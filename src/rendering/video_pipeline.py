@@ -7,6 +7,7 @@ import csv
 import json
 import logging
 import math
+import time
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable
@@ -155,13 +156,28 @@ class MatchVideoAnalyzer:
         }
 
     @staticmethod
-    def _init_live_cv(use_fine_tuned_player: bool) -> dict[str, Any]:
+    def _init_live_cv(
+        use_fine_tuned_player: bool,
+        device: str = "auto",
+        backend: str = "pytorch",
+        precision: str = "auto",
+    ) -> dict[str, Any]:
         from src.cv.detector_tracker import FootballDetectorTracker
         from src.cv.team_classifier import JerseyTeamClassifier
 
-        detector = FootballDetectorTracker(use_fine_tuned_player=use_fine_tuned_player)
+        detector = FootballDetectorTracker(
+            use_fine_tuned_player=use_fine_tuned_player,
+            device=device,
+            backend=backend,
+            precision=precision,
+            extract_contours=False,
+        )
         classifier = JerseyTeamClassifier()
-        homography = PitchHomographyEstimator()
+        homography = PitchHomographyEstimator(
+            device=device,
+            backend=backend,
+            precision=precision,
+        )
         return {"detector": detector, "classifier": classifier, "homography": homography}
 
     @staticmethod
@@ -295,6 +311,10 @@ class MatchVideoAnalyzer:
         calib_json_path: str | None = None,
         use_fine_tuned_player: bool = True,
         progress_cb: Callable[[int, int, str], None] | None = None,
+        device: str = "auto",
+        backend: str = "pytorch",
+        precision: str = "auto",
+        batch_size: int = 0,
     ) -> dict[str, Any]:
         """Run end-to-end video analysis, render broadcast H.264 MP4, and export JSON/CSV reports."""
         cap_path = _to_relative_path(video_path)
@@ -341,7 +361,42 @@ class MatchVideoAnalyzer:
         sp_eng: SetPieceAnalyzer = engines["set_piece"]
         stats_eng: PlayerRatingsAndStatsAggregator = engines["stats"]
 
-        live_cv = self._init_live_cv(use_fine_tuned_player=use_fine_tuned_player) if run_mode == "live_yolo" else None
+        live_cv = (
+            self._init_live_cv(
+                use_fine_tuned_player=use_fine_tuned_player,
+                device=device,
+                backend=backend,
+                precision=precision,
+            )
+            if run_mode == "live_yolo"
+            else None
+        )
+
+        hw_info: dict[str, Any] = {}
+        if live_cv is not None:
+            det_obj = live_cv["detector"]
+            if hasattr(det_obj, "hardware_info"):
+                try:
+                    hw_info = dict(det_obj.hardware_info())
+                except Exception as exc:
+                    logger.debug("detector.hardware_info() failed: %s", exc)
+            resolved_dev = str(hw_info.get("device") or getattr(det_obj, "device", device))
+            if batch_size > 0:
+                effective_batch_size = int(batch_size)
+            elif resolved_dev.startswith("cuda"):
+                effective_batch_size = int(hw_info.get("recommended_batch_size", 4) or 4)
+            else:
+                effective_batch_size = 1
+            logger.info(
+                "Live CV initialized: device=%s backend=%s precision=%s batch_size=%d",
+                resolved_dev,
+                hw_info.get("backend", getattr(det_obj, "backend", backend)),
+                hw_info.get("precision", getattr(det_obj, "precision", precision)),
+                effective_batch_size,
+            )
+        else:
+            effective_batch_size = 1
+
         hud = BroadcastHUDRenderer(team_names=team_names)
 
         frame_buffer: deque[tuple[np.ndarray, FrameTelemetry, Any]] = deque(maxlen=90)
@@ -367,272 +422,297 @@ class MatchVideoAnalyzer:
         out_mp4 = Path(output_video_path)
         out_mp4.parent.mkdir(parents=True, exist_ok=True)
 
+        t_start = time.perf_counter()
         with H264VideoWriter(out_mp4, fps=fps, quality=8) as writer:
             frame_idx = 0
             while True:
                 if max_frames is not None and frame_idx >= max_frames:
                     break
-                ok, frame_bgr = cap.read()
-                if not ok:
-                    break
 
-                timestamp_s = frame_idx / fps
-                homography_obj: PitchHomographyEstimator | None = calib_homography
-
-                if run_mode == "calibrated_showcase" and frame_idx in gt_frames_map:
-                    gt = gt_frames_map[frame_idx]
-                    cur_phase = gt.get("phase")
-                    if prev_phase is not None and cur_phase != prev_phase:
-                        hud.reset_trails()
-                        self._reset_transient_on_cut(engines)
-                        held_shot = None
-                        held_shot_until_frame = -1
-                        held_set_piece = None
-                    prev_phase = cur_phase
-
-                    players: list[TrackedPlayerFrame] = []
-                    for gp in gt.get("players", []):
-                        bbox = tuple(float(v) for v in gp["bbox_xyxy"])
-                        # Real HSV grass-subtraction silhouette contours from rendered frames
-                        contour = _extract_player_contour_hsv(frame_bgr, bbox)  # type: ignore[arg-type]
-                        players.append(
-                            TrackedPlayerFrame(
-                                track_id=int(gp["track_id"]),
-                                team_id=int(gp["team_id"]),
-                                role=str(gp["role"]),
-                                bbox_xyxy=bbox,  # type: ignore[arg-type]
-                                foot_px=(float(gp["foot_px"][0]), float(gp["foot_px"][1])),
-                                pitch_xy_m=(float(gp["pitch_xy_m"][0]), float(gp["pitch_xy_m"][1])),
-                                contour_px=contour,
-                            )
-                        )
-                    gb = gt.get("ball", {})
-                    ball_pitch_xy_m = (
-                        (float(gb["pitch_xy_m"][0]), float(gb["pitch_xy_m"][1]))
-                        if gb.get("pitch_xy_m")
-                        else None
-                    )
-                    ball_bbox_xyxy = tuple(float(v) for v in gb["bbox_xyxy"]) if gb.get("bbox_xyxy") else None
-                    ball_center_px = (
-                        (float(gb["center_px"][0]), float(gb["center_px"][1]))
-                        if gb.get("center_px")
-                        else None
-                    )
-                    ball_is_interp = False
-                else:
-                    # Live YOLO11-seg + fine-tuned soccer detector + ByteTrack + CIE Lab + 32-kp homography
+                if run_mode == "live_yolo" and effective_batch_size > 1:
+                    remaining = (max_frames - frame_idx) if max_frames is not None else effective_batch_size
+                    to_read = min(effective_batch_size, remaining)
+                    batch_frames: list[np.ndarray] = []
+                    for _ in range(to_read):
+                        ok, f_bgr = cap.read()
+                        if not ok:
+                            break
+                        batch_frames.append(f_bgr)
+                    if not batch_frames:
+                        break
                     assert live_cv is not None
                     det = live_cv["detector"]
-                    clf = live_cv["classifier"]
-                    hom: PitchHomographyEstimator = live_cv["homography"]
-
-                    hom.update(frame_bgr, frame_idx=frame_idx)
-                    homography_obj = hom
-
-                    det_out = det.process_frame(frame_bgr)
-                    raw_players = det_out.get("players", [])
-                    ball_dict = det_out.get("ball", {})
-
-                    # Project player feet first so GK heuristic in classifier has pitch coordinates
-                    pitch_coords_map: dict[int, tuple[float, float]] = {}
-                    if hom.is_calibrated and raw_players:
-                        feet = np.array([rp["foot_px"] for rp in raw_players], dtype=np.float64)
-                        proj = hom.px_to_meters(feet)
-                        for rp, pm in zip(raw_players, proj):
-                            pitch_coords_map[int(rp["track_id"])] = (
-                                float(np.clip(pm[0], 0.0, PITCH_LENGTH_M)),
-                                float(np.clip(pm[1], 0.0, PITCH_WIDTH_M)),
-                            )
-
-                    classified = clf.classify_players(
-                        frame_bgr,
-                        raw_players,
-                        pitch_coords_m=pitch_coords_map if pitch_coords_map else None,
-                    )
-
-                    players = []
-                    for cp in classified:
-                        tid = int(cp["track_id"])
-                        pm_xy = pitch_coords_map.get(tid, (PITCH_LENGTH_M / 2.0, PITCH_WIDTH_M / 2.0))
-                        players.append(
-                            TrackedPlayerFrame(
-                                track_id=tid,
-                                team_id=int(cp.get("team_id", 0)),
-                                role=str(cp.get("role", "PLAYER")),
-                                bbox_xyxy=tuple(float(v) for v in cp["bbox_xyxy"]),  # type: ignore[arg-type]
-                                foot_px=(float(cp["foot_px"][0]), float(cp["foot_px"][1])),
-                                pitch_xy_m=pm_xy,
-                                contour_px=list(cp.get("contour_px", [])),
-                            )
-                        )
-
-                    ball_center_raw = ball_dict.get("center_px")
-                    ball_bbox_raw = ball_dict.get("bbox_xyxy")
-                    ball_is_interp = bool(ball_dict.get("is_interpolated", False))
-                    ball_center_px = (
-                        (float(ball_center_raw[0]), float(ball_center_raw[1]))
-                        if ball_center_raw is not None
-                        else None
-                    )
-                    ball_bbox_xyxy = tuple(float(v) for v in ball_bbox_raw) if ball_bbox_raw is not None else None
-                    ball_pitch_xy_m = None
-                    if ball_center_px is not None and hom.is_calibrated:
-                        bp = hom.px_to_meters([ball_center_px])[0]
-                        ball_pitch_xy_m = (
-                            float(np.clip(bp[0], 0.0, PITCH_LENGTH_M)),
-                            float(np.clip(bp[1], 0.0, PITCH_WIDTH_M)),
-                        )
-
-                # 1. Biomechanics, ball kinematics, possession, events, defensive lines
-                bio_out = bio_eng.update(
-                    frame_idx=frame_idx,
-                    timestamp_s=timestamp_s,
-                    players=players,
-                    ball_pitch_xy_m=ball_pitch_xy_m,
-                    ball_bbox_xyxy=ball_bbox_xyxy,  # type: ignore[arg-type]
-                    ball_center_px=ball_center_px,
-                    ball_is_interpolated=ball_is_interp,
-                    defending_goal_x=defending_goal_override,
-                )
-                players = bio_out["players"]
-                ball: BallFrameState = bio_out["ball"]
-                ball_vel_mps = bio_out["ball_velocity_mps"]
-                team_lines = bio_out["team_lines"]
-                inter_links = bio_out["inter_player_links"]
-                possession_pct = bio_out["possession_pct"]
-                bio_events = bio_out["events"]
-                goals_map = bio_out["defending_goal_x"]
-
-                # 2. Shot detection and tactical root-cause replay diagnosis
-                new_shot = shot_eng.update(
-                    frame_idx=frame_idx,
-                    timestamp_s=timestamp_s,
-                    players=players,
-                    ball=ball,
-                    ball_velocity_mps=ball_vel_mps,
-                    team_lines=team_lines,
-                    defending_goal_x=goals_map,
-                )
-                if new_shot is not None:
-                    recorded_shots[new_shot.shot_id] = new_shot
-                    pending_replays[new_shot.frame_idx + 12] = new_shot
-                    held_shot = new_shot
-                    held_shot_until_frame = frame_idx + 32
-                    held_set_piece = None
-
-                # 3. Set-piece detection (only when not inside active shot hold)
-                new_sp = sp_eng.update(
-                    frame_idx=frame_idx,
-                    timestamp_s=timestamp_s,
-                    players=players,
-                    ball=ball,
-                    defending_goal_x=goals_map,
-                )
-                if new_sp is not None:
-                    recorded_set_pieces[new_sp.event_id] = new_sp
-                    held_set_piece = new_sp
-
-                # Clear held overlays once phase moves on
-                if held_shot is not None and frame_idx > held_shot_until_frame:
-                    held_shot = None
-                if held_set_piece is not None and ball.speed_kmh >= SET_PIECE_STATIONARY_SPEED_KMH:
-                    held_set_piece = None
-
-                # 4. Sync events, kinematics & ratings
-                team_summary = self._record_events_and_sync_stats(
-                    stats_eng=stats_eng,
-                    bio_eng=bio_eng,
-                    players=players,
-                    bio_events=bio_events,
-                    new_shot=new_shot,
-                    new_sp=new_sp,
-                )
-
-                # Choose HUD mode
-                if held_shot is not None:
-                    mode_str = "SHOT_MODE"
-                elif held_set_piece is not None:
-                    mode_str = (
-                        "SET_PIECE_CORNER"
-                        if held_set_piece.set_piece_type == "CORNER"
-                        else "SET_PIECE_FOUL"
+                    if len(batch_frames) > 1:
+                        batch_det_outs = det.process_batch(batch_frames)
+                    else:
+                        batch_det_outs = [det.process_frame(batch_frames[0])]
+                    frame_items: list[tuple[np.ndarray, dict[str, Any] | None]] = list(
+                        zip(batch_frames, batch_det_outs)
                     )
                 else:
-                    mode_str = "LIVE_OPEN_PLAY"
+                    ok, f_bgr = cap.read()
+                    if not ok:
+                        break
+                    frame_items = [(f_bgr, None)]
 
-                telemetry = FrameTelemetry(
-                    frame_idx=frame_idx,
-                    timestamp_s=timestamp_s,
-                    mode=mode_str,
-                    players=players,
-                    ball=ball,
-                    team_lines=team_lines,
-                    inter_player_links=inter_links,
-                    possession_pct=possession_pct,
-                    cumulative_xg=team_summary["cumulative_xg"],
-                    shots_on_target=team_summary["shots_on_target"],
-                    shots_off_target=team_summary["shots_off_target"],
-                    active_shot=held_shot,
-                    active_set_piece=held_set_piece if held_shot is None else None,
-                )
-                last_telemetry = telemetry
+                for frame_bgr, precomputed_det_out in frame_items:
+                    timestamp_s = frame_idx / fps
+                    homography_obj: PitchHomographyEstimator | None = calib_homography
 
-                # Rolling buffer for slow-mo tactical replays
-                frame_buffer.append((frame_bgr.copy(), copy.deepcopy(telemetry), homography_obj))
+                    if run_mode == "calibrated_showcase" and frame_idx in gt_frames_map:
+                        gt = gt_frames_map[frame_idx]
+                        cur_phase = gt.get("phase")
+                        if prev_phase is not None and cur_phase != prev_phase:
+                            hud.reset_trails()
+                            self._reset_transient_on_cut(engines)
+                            held_shot = None
+                            held_shot_until_frame = -1
+                            held_set_piece = None
+                        prev_phase = cur_phase
 
-                # Downsampled trajectories for Streamlit heatmaps
-                if frame_idx % 2 == 0:
-                    for pl in players:
-                        if pl.role == "REF":
-                            continue
-                        player_trajectories.setdefault(str(pl.track_id), []).append(
-                            [round(float(pl.pitch_xy_m[0]), 2), round(float(pl.pitch_xy_m[1]), 2)]
+                        players: list[TrackedPlayerFrame] = []
+                        for gp in gt.get("players", []):
+                            bbox = tuple(float(v) for v in gp["bbox_xyxy"])
+                            # Real HSV grass-subtraction silhouette contours from rendered frames
+                            contour = _extract_player_contour_hsv(frame_bgr, bbox)  # type: ignore[arg-type]
+                            players.append(
+                                TrackedPlayerFrame(
+                                    track_id=int(gp["track_id"]),
+                                    team_id=int(gp["team_id"]),
+                                    role=str(gp["role"]),
+                                    bbox_xyxy=bbox,  # type: ignore[arg-type]
+                                    foot_px=(float(gp["foot_px"][0]), float(gp["foot_px"][1])),
+                                    pitch_xy_m=(float(gp["pitch_xy_m"][0]), float(gp["pitch_xy_m"][1])),
+                                    contour_px=contour,
+                                )
+                            )
+                        gb = gt.get("ball", {})
+                        ball_pitch_xy_m = (
+                            (float(gb["pitch_xy_m"][0]), float(gb["pitch_xy_m"][1]))
+                            if gb.get("pitch_xy_m")
+                            else None
+                        )
+                        ball_bbox_xyxy = tuple(float(v) for v in gb["bbox_xyxy"]) if gb.get("bbox_xyxy") else None
+                        ball_center_px = (
+                            (float(gb["center_px"][0]), float(gb["center_px"][1]))
+                            if gb.get("center_px")
+                            else None
+                        )
+                        ball_is_interp = False
+                    else:
+                        # Live YOLO11-seg + fine-tuned soccer detector + ByteTrack + CIE Lab + 32-kp homography
+                        assert live_cv is not None
+                        det = live_cv["detector"]
+                        clf = live_cv["classifier"]
+                        hom: PitchHomographyEstimator = live_cv["homography"]
+
+                        hom.update(frame_bgr, frame_idx=frame_idx)
+                        homography_obj = hom
+
+                        det_out = precomputed_det_out if precomputed_det_out is not None else det.process_frame(frame_bgr)
+                        raw_players = det_out.get("players", [])
+                        ball_dict = det_out.get("ball", {})
+
+                        # Project player feet first so GK heuristic in classifier has pitch coordinates
+                        pitch_coords_map: dict[int, tuple[float, float]] = {}
+                        if hom.is_calibrated and raw_players:
+                            feet = np.array([rp["foot_px"] for rp in raw_players], dtype=np.float64)
+                            proj = hom.px_to_meters(feet)
+                            for rp, pm in zip(raw_players, proj):
+                                pitch_coords_map[int(rp["track_id"])] = (
+                                    float(np.clip(pm[0], 0.0, PITCH_LENGTH_M)),
+                                    float(np.clip(pm[1], 0.0, PITCH_WIDTH_M)),
+                                )
+
+                        classified = clf.classify_players(
+                            frame_bgr,
+                            raw_players,
+                            pitch_coords_m=pitch_coords_map if pitch_coords_map else None,
                         )
 
-                l0 = team_lines.get(0)
-                l1 = team_lines.get(1)
-                primary = l1 or l0
-                if primary is not None:
-                    line_h_samples.append(primary.line_height_m)
-                    back_w_samples.append(primary.back_line_width_m)
-                peak_ball_speed_kmh = max(peak_ball_speed_kmh, float(ball.speed_kmh))
+                        players = []
+                        for cp in classified:
+                            tid = int(cp["track_id"])
+                            pm_xy = pitch_coords_map.get(tid, (PITCH_LENGTH_M / 2.0, PITCH_WIDTH_M / 2.0))
+                            players.append(
+                                TrackedPlayerFrame(
+                                    track_id=tid,
+                                    team_id=int(cp.get("team_id", 0)),
+                                    role=str(cp.get("role", "PLAYER")),
+                                    bbox_xyxy=tuple(float(v) for v in cp["bbox_xyxy"]),  # type: ignore[arg-type]
+                                    foot_px=(float(cp["foot_px"][0]), float(cp["foot_px"][1])),
+                                    pitch_xy_m=pm_xy,
+                                    contour_px=list(cp.get("contour_px", [])),
+                                )
+                            )
 
-                frame_series.append(
-                    {
-                        "frame_idx": frame_idx,
-                        "timestamp_s": round(timestamp_s, 3),
-                        "mode": telemetry.mode,
-                        "line_height_team_0_m": round(l0.line_height_m, 2) if l0 else None,
-                        "line_height_team_1_m": round(l1.line_height_m, 2) if l1 else None,
-                        "back_line_width_team_0_m": round(l0.back_line_width_m, 2) if l0 else None,
-                        "back_line_width_team_1_m": round(l1.back_line_width_m, 2) if l1 else None,
-                        "ball_speed_kmh": round(float(ball.speed_kmh), 2),
-                        "ball_speed_mps": round(float(ball.speed_mps), 2),
-                        "possession_a_pct": round(float(possession_pct[0]), 1),
-                        "possession_b_pct": round(float(possession_pct[1]), 1),
-                        "xg_a": round(float(telemetry.cumulative_xg[0]), 3),
-                        "xg_b": round(float(telemetry.cumulative_xg[1]), 3),
-                    }
-                )
+                        ball_center_raw = ball_dict.get("center_px")
+                        ball_bbox_raw = ball_dict.get("bbox_xyxy")
+                        ball_is_interp = bool(ball_dict.get("is_interpolated", False))
+                        ball_center_px = (
+                            (float(ball_center_raw[0]), float(ball_center_raw[1]))
+                            if ball_center_raw is not None
+                            else None
+                        )
+                        ball_bbox_xyxy = tuple(float(v) for v in ball_bbox_raw) if ball_bbox_raw is not None else None
+                        ball_pitch_xy_m = None
+                        if ball_center_px is not None and hom.is_calibrated:
+                            bp = hom.px_to_meters([ball_center_px])[0]
+                            ball_pitch_xy_m = (
+                                float(np.clip(bp[0], 0.0, PITCH_LENGTH_M)),
+                                float(np.clip(bp[1], 0.0, PITCH_WIDTH_M)),
+                            )
 
-                # Render main broadcast frame
-                rendered_frame = hud.render_frame(frame_bgr, telemetry, homography_obj)
-                writer.write(rendered_frame)
-
-                # Splice triggered slow-mo replay + freeze-frame at shot.frame_idx + 12
-                if frame_idx in pending_replays:
-                    shot_to_replay = pending_replays.pop(frame_idx)
-                    self._splice_replay(writer, hud, shot_to_replay, frame_buffer)
-                    replay_events_inserted += 1
-
-                frames_processed += 1
-                frame_idx += 1
-                if progress_cb is not None:
-                    progress_cb(
-                        frames_processed,
-                        max(limit, frames_processed),
-                        f"Analyzing frame {frames_processed}/{limit or '?'}",
+                    # 1. Biomechanics, ball kinematics, possession, events, defensive lines
+                    bio_out = bio_eng.update(
+                        frame_idx=frame_idx,
+                        timestamp_s=timestamp_s,
+                        players=players,
+                        ball_pitch_xy_m=ball_pitch_xy_m,
+                        ball_bbox_xyxy=ball_bbox_xyxy,  # type: ignore[arg-type]
+                        ball_center_px=ball_center_px,
+                        ball_is_interpolated=ball_is_interp,
+                        defending_goal_x=defending_goal_override,
                     )
+                    players = bio_out["players"]
+                    ball: BallFrameState = bio_out["ball"]
+                    ball_vel_mps = bio_out["ball_velocity_mps"]
+                    team_lines = bio_out["team_lines"]
+                    inter_links = bio_out["inter_player_links"]
+                    possession_pct = bio_out["possession_pct"]
+                    bio_events = bio_out["events"]
+                    goals_map = bio_out["defending_goal_x"]
+
+                    # 2. Shot detection and tactical root-cause replay diagnosis
+                    new_shot = shot_eng.update(
+                        frame_idx=frame_idx,
+                        timestamp_s=timestamp_s,
+                        players=players,
+                        ball=ball,
+                        ball_velocity_mps=ball_vel_mps,
+                        team_lines=team_lines,
+                        defending_goal_x=goals_map,
+                    )
+                    if new_shot is not None:
+                        recorded_shots[new_shot.shot_id] = new_shot
+                        pending_replays[new_shot.frame_idx + 12] = new_shot
+                        held_shot = new_shot
+                        held_shot_until_frame = frame_idx + 32
+                        held_set_piece = None
+
+                    # 3. Set-piece detection (only when not inside active shot hold)
+                    new_sp = sp_eng.update(
+                        frame_idx=frame_idx,
+                        timestamp_s=timestamp_s,
+                        players=players,
+                        ball=ball,
+                        defending_goal_x=goals_map,
+                    )
+                    if new_sp is not None:
+                        recorded_set_pieces[new_sp.event_id] = new_sp
+                        held_set_piece = new_sp
+
+                    # Clear held overlays once phase moves on
+                    if held_shot is not None and frame_idx > held_shot_until_frame:
+                        held_shot = None
+                    if held_set_piece is not None and ball.speed_kmh >= SET_PIECE_STATIONARY_SPEED_KMH:
+                        held_set_piece = None
+
+                    # 4. Sync events, kinematics & ratings
+                    team_summary = self._record_events_and_sync_stats(
+                        stats_eng=stats_eng,
+                        bio_eng=bio_eng,
+                        players=players,
+                        bio_events=bio_events,
+                        new_shot=new_shot,
+                        new_sp=new_sp,
+                    )
+
+                    # Choose HUD mode
+                    if held_shot is not None:
+                        mode_str = "SHOT_MODE"
+                    elif held_set_piece is not None:
+                        mode_str = (
+                            "SET_PIECE_CORNER"
+                            if held_set_piece.set_piece_type == "CORNER"
+                            else "SET_PIECE_FOUL"
+                        )
+                    else:
+                        mode_str = "LIVE_OPEN_PLAY"
+
+                    telemetry = FrameTelemetry(
+                        frame_idx=frame_idx,
+                        timestamp_s=timestamp_s,
+                        mode=mode_str,
+                        players=players,
+                        ball=ball,
+                        team_lines=team_lines,
+                        inter_player_links=inter_links,
+                        possession_pct=possession_pct,
+                        cumulative_xg=team_summary["cumulative_xg"],
+                        shots_on_target=team_summary["shots_on_target"],
+                        shots_off_target=team_summary["shots_off_target"],
+                        active_shot=held_shot,
+                        active_set_piece=held_set_piece if held_shot is None else None,
+                    )
+                    last_telemetry = telemetry
+
+                    # Rolling buffer for slow-mo tactical replays
+                    frame_buffer.append((frame_bgr.copy(), copy.deepcopy(telemetry), homography_obj))
+
+                    # Downsampled trajectories for Streamlit heatmaps
+                    if frame_idx % 2 == 0:
+                        for pl in players:
+                            if pl.role == "REF":
+                                continue
+                            player_trajectories.setdefault(str(pl.track_id), []).append(
+                                [round(float(pl.pitch_xy_m[0]), 2), round(float(pl.pitch_xy_m[1]), 2)]
+                            )
+
+                    l0 = team_lines.get(0)
+                    l1 = team_lines.get(1)
+                    primary = l1 or l0
+                    if primary is not None:
+                        line_h_samples.append(primary.line_height_m)
+                        back_w_samples.append(primary.back_line_width_m)
+                    peak_ball_speed_kmh = max(peak_ball_speed_kmh, float(ball.speed_kmh))
+
+                    frame_series.append(
+                        {
+                            "frame_idx": frame_idx,
+                            "timestamp_s": round(timestamp_s, 3),
+                            "mode": telemetry.mode,
+                            "line_height_team_0_m": round(l0.line_height_m, 2) if l0 else None,
+                            "line_height_team_1_m": round(l1.line_height_m, 2) if l1 else None,
+                            "back_line_width_team_0_m": round(l0.back_line_width_m, 2) if l0 else None,
+                            "back_line_width_team_1_m": round(l1.back_line_width_m, 2) if l1 else None,
+                            "ball_speed_kmh": round(float(ball.speed_kmh), 2),
+                            "ball_speed_mps": round(float(ball.speed_mps), 2),
+                            "possession_a_pct": round(float(possession_pct[0]), 1),
+                            "possession_b_pct": round(float(possession_pct[1]), 1),
+                            "xg_a": round(float(telemetry.cumulative_xg[0]), 3),
+                            "xg_b": round(float(telemetry.cumulative_xg[1]), 3),
+                        }
+                    )
+
+                    # Render main broadcast frame
+                    rendered_frame = hud.render_frame(frame_bgr, telemetry, homography_obj)
+                    writer.write(rendered_frame)
+
+                    # Splice triggered slow-mo replay + freeze-frame at shot.frame_idx + 12
+                    if frame_idx in pending_replays:
+                        shot_to_replay = pending_replays.pop(frame_idx)
+                        self._splice_replay(writer, hud, shot_to_replay, frame_buffer)
+                        replay_events_inserted += 1
+
+                    frames_processed += 1
+                    frame_idx += 1
+                    if progress_cb is not None:
+                        progress_cb(
+                            frames_processed,
+                            max(limit, frames_processed),
+                            f"Analyzing frame {frames_processed}/{limit or '?'}",
+                        )
 
             # Flush any trailing shot replay if clip ends right after the shot
             for _trig, shot_to_replay in list(pending_replays.items()):
@@ -643,6 +723,7 @@ class MatchVideoAnalyzer:
             output_frames = writer.frame_count
 
         cap.release()
+        elapsed_s = time.perf_counter() - t_start
 
         players_stats = stats_eng.get_all_stats()
         _export_players_csv(players_stats, Path(players_csv_path))
@@ -667,6 +748,32 @@ class MatchVideoAnalyzer:
             len(sp.get("mistakes", [])) for sp in sp_list
         )
 
+        if live_cv is not None:
+            det_obj = live_cv["detector"]
+            hw_meta: dict[str, Any] = {
+                "device": str(hw_info.get("device") or getattr(det_obj, "device", device)),
+                "device_name": str(
+                    hw_info.get("device_name")
+                    or hw_info.get("name")
+                    or getattr(det_obj, "device", device)
+                ),
+                "backend": str(hw_info.get("backend") or getattr(det_obj, "backend", backend)),
+                "precision": str(hw_info.get("precision") or getattr(det_obj, "precision", precision)),
+                "batch_size": effective_batch_size,
+                "elapsed_s": round(elapsed_s, 2),
+                "processing_fps": round(frames_processed / max(elapsed_s, 1e-6), 2),
+            }
+        else:
+            hw_meta = {
+                "device": "cpu",
+                "device_name": "CPU (Calibrated Showcase)",
+                "backend": "calibrated_showcase",
+                "precision": "fp32",
+                "batch_size": 1,
+                "elapsed_s": round(elapsed_s, 2),
+                "processing_fps": round(frames_processed / max(elapsed_s, 1e-6), 2),
+            }
+
         summary: dict[str, Any] = {
             "metadata": {
                 "video_path": cap_path,
@@ -682,6 +789,7 @@ class MatchVideoAnalyzer:
                 "replay_events_inserted": replay_events_inserted,
                 "team_names": {str(k): v for k, v in team_names.items()},
                 "xg_model_loaded": engines["xg_model"] is not None,
+                "hardware": hw_meta,
             },
             "kpis": {
                 "possession_pct": [round(last_telemetry.possession_pct[0], 1), round(last_telemetry.possession_pct[1], 1)]

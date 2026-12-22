@@ -207,6 +207,25 @@ def _get_xg_predictor() -> PremierLeagueXGPredictor | None:
     return PremierLeagueXGPredictor(mp)
 
 
+@st.cache_resource
+def _get_hardware_profile() -> dict[str, Any]:
+    try:
+        from src.cv.accelerator import probe_hardware
+
+        profile = probe_hardware()
+        if hasattr(profile, "to_dict"):
+            return dict(profile.to_dict())
+        return dict(profile)
+    except Exception:
+        return {
+            "device_name": "CPU (accelerator module unavailable)",
+            "recommended_device": "cpu",
+            "vram_total_mb": 0,
+            "recommended_precision": "fp32",
+            "ort_providers": [],
+        }
+
+
 # Header and sidebar dataset selector
 st.markdown(
     """
@@ -240,9 +259,33 @@ with st.sidebar:
         summary = None
 
     st.markdown("---")
+    st.markdown("### Hardware Acceleration")
+    hw_profile = _get_hardware_profile()
+    ort_providers = hw_profile.get("ort_providers") or hw_profile.get("onnx_providers") or []
+    has_cuda_ep = "CUDAExecutionProvider" in ort_providers
+    cuda_ep_status = "ACTIVE" if has_cuda_ep else "CPU ONLY"
+    vram_raw = hw_profile.get("vram_total_mb", 0)
+    vram_txt = f"{float(vram_raw):.0f} MB" if vram_raw else "N/A"
+    st.markdown(
+        f"""
+        <div class="pv-card" style="font-size: 0.86rem; line-height: 1.55;">
+          <b>Device:</b> {hw_profile.get("device_name", "Unknown")}<br>
+          <b>Recommended:</b> <code>{hw_profile.get("recommended_device", "cpu")}</code><br>
+          <b>VRAM Total:</b> {vram_txt}<br>
+          <b>Precision:</b> <code>{hw_profile.get("recommended_precision", "fp32")}</code><br>
+          <b>CUDAExecutionProvider:</b> <code>{cuda_ep_status}</code>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    st.markdown("---")
     st.markdown("### Analyze Custom Video (.mp4)")
     uploaded = st.file_uploader("Upload a match clip", type=["mp4", "mov", "avi"])
     up_max_frames = st.slider("Max frames to process", 50, 400, 150, step=25)
+    hw_c1, hw_c2 = st.columns(2)
+    up_device = hw_c1.selectbox("Device", ["auto", "cuda:0", "cpu"], index=0)
+    up_backend = hw_c2.selectbox("Backend", ["pytorch", "onnx"], index=0)
     if uploaded is not None and st.button("Run YOLO Tracking", use_container_width=True):
         with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
             tmp.write(uploaded.read())
@@ -260,6 +303,8 @@ with st.sidebar:
             players_csv_path=str((OUTPUTS_DIR / "uploaded_match_players.csv").as_posix()),
             max_frames=up_max_frames,
             progress_cb=_cb,
+            device=up_device,
+            backend=up_backend,
         )
         prog.empty()
         st.success("Analysis complete. Select `Custom Uploaded Match` to inspect results.")
@@ -809,7 +854,12 @@ with tab6:
         mode_lbl = live_data.get("mode", "LIVE_OPEN_PLAY")
         frames_lbl = live_data.get("frames_processed", 0)
         ts_lbl = live_data.get("timestamp_utc", "")
-        st.caption(f"Source: `{src_lbl}` | Mode: `{mode_lbl}` | Frames: `{frames_lbl}` | Updated: `{ts_lbl}`")
+        hw_parts = []
+        for k, label in [("device", "Device"), ("backend", "Backend"), ("precision", "Precision")]:
+            if live_data.get(k) is not None:
+                hw_parts.append(f"{label}: `{live_data[k]}`")
+        hw_suffix = (" | " + " | ".join(hw_parts)) if hw_parts else ""
+        st.caption(f"Source: `{src_lbl}` | Mode: `{mode_lbl}` | Frames: `{frames_lbl}`{hw_suffix} | Updated: `{ts_lbl}`")
 
         lc1, lc2 = st.columns(2)
         with lc1:
@@ -842,9 +892,131 @@ with tab6:
         "# Analyze a stream URL (HLS/RTSP) or webcam index\n"
         ".\\.venv\\Scripts\\python.exe main.py live --source \"https://example.com/stream.m3u8\" --detect-every 2 --imgsz 640\n\n"
         "# Offline analysis of a local match video\n"
-        ".\\.venv\\Scripts\\python.exe main.py analyze --video data/videos/0bfacc_0.mp4 --out-prefix outputs/real_match --max-frames 200",
+        ".\\.venv\\Scripts\\python.exe main.py analyze --video data/videos/0bfacc_0.mp4 --out-prefix outputs/real_match --max-frames 200 --device auto --backend pytorch\n\n"
+        "# Hardware inference benchmark (CPU vs CUDA / ONNX)\n"
+        ".\\.venv\\Scripts\\python.exe main.py benchmark --video data/videos/121364_0.mp4 --frames 36 --warmup 4",
         language="powershell",
     )
+
+    st.markdown("---")
+    st.markdown("#### Hardware Inference Benchmark")
+    bench_path = ML_DIAG_DIR / "gpu_benchmark.json"
+    bench_data = _load_json(bench_path)
+    if bench_data is None:
+        st.info(
+            "No benchmark report found at `outputs/ml_diagnostics/gpu_benchmark.json`. "
+            "Run `main.py benchmark` to measure FPS and speedup across configurations."
+        )
+    else:
+        raw_results = (
+            bench_data.get("results")
+            or bench_data.get("benchmarks")
+            or bench_data.get("configs")
+            or {}
+        )
+        if isinstance(raw_results, dict):
+            raw_rows = [{"config": k, **v} for k, v in raw_results.items() if isinstance(v, dict)]
+        else:
+            raw_rows = list(raw_results)
+        if not raw_rows:
+            st.info("Benchmark JSON exists but contains no configuration rows.")
+        else:
+            df_bench = pd.DataFrame(raw_rows)
+            bench_hw = bench_data.get("hardware")
+            if isinstance(bench_hw, dict):
+                st.caption(
+                    f"Host Device: `{bench_hw.get('device_name', 'Unknown')}` | "
+                    f"Recommended: `{bench_hw.get('recommended_device', 'cpu')}` | "
+                    f"VRAM: `{bench_hw.get('vram_total_mb', 0)} MB`"
+                )
+            st.dataframe(df_bench, use_container_width=True, hide_index=True)
+
+            label_col = next(
+                (c for c in ["config", "name", "label", "profile"] if c in df_bench.columns),
+                None,
+            )
+            if label_col is not None:
+                chart_labels = df_bench[label_col].astype(str).tolist()
+            else:
+                chart_labels = [
+                    f"{r.get('device', '?')}-{r.get('backend', '?')}-{r.get('imgsz', '?')}"
+                    for r in raw_rows
+                ]
+
+            fps_col = next((c for c in ["fps", "mean_fps", "throughput_fps"] if c in df_bench.columns), None)
+            spd_col = next(
+                (
+                    c
+                    for c in ["speedup_vs_cpu_640", "speedup_vs_cpu_960", "speedup_vs_cpu", "speedup"]
+                    if c in df_bench.columns
+                ),
+                None,
+            )
+            if fps_col is not None or spd_col is not None:
+                n_panels = int(fps_col is not None) + int(spd_col is not None)
+                fig_b, axes_b = plt.subplots(1, n_panels, figsize=(7.0 * n_panels, 4.0), facecolor="#0d0816")
+                if n_panels == 1:
+                    axes_b = [axes_b]
+                p_idx = 0
+                if fps_col is not None:
+                    ax_f = axes_b[p_idx]
+                    vals_f = pd.to_numeric(df_bench[fps_col], errors="coerce").fillna(0.0).tolist()
+                    ax_f.set_facecolor("#160d24")
+                    bars_f = ax_f.bar(range(len(chart_labels)), vals_f, color="#00e5ff", edgecolor="#ccf9ff")
+                    for b, v in zip(bars_f, vals_f):
+                        ax_f.text(
+                            b.get_x() + b.get_width() / 2,
+                            v + max(vals_f or [1.0]) * 0.02,
+                            f"{v:.1f}",
+                            color="white",
+                            ha="center",
+                            va="bottom",
+                            fontsize=8,
+                            fontweight="bold",
+                        )
+                    ax_f.set_xticks(range(len(chart_labels)))
+                    ax_f.set_xticklabels(chart_labels, rotation=20, ha="right", color="#d5cbe8", fontsize=8)
+                    ax_f.set_ylabel("FPS", color="#c9bfe0", fontsize=9)
+                    ax_f.set_title("Measured Inference Throughput (FPS)", color="white", fontsize=10)
+                    ax_f.tick_params(colors="#d5cbe8", labelsize=8)
+                    ax_f.grid(axis="y", alpha=0.18, color="#8f78b8")
+                    for sp_name in ["top", "right"]:
+                        ax_f.spines[sp_name].set_visible(False)
+                    for sp_name in ["bottom", "left"]:
+                        ax_f.spines[sp_name].set_color("#463363")
+                    p_idx += 1
+
+                if spd_col is not None:
+                    ax_s = axes_b[p_idx]
+                    vals_s = pd.to_numeric(df_bench[spd_col], errors="coerce").fillna(0.0).tolist()
+                    ax_s.set_facecolor("#160d24")
+                    bars_s = ax_s.bar(range(len(chart_labels)), vals_s, color="#3cff78", edgecolor="#d4ffe2")
+                    for b, v in zip(bars_s, vals_s):
+                        ax_s.text(
+                            b.get_x() + b.get_width() / 2,
+                            v + max(vals_s or [1.0]) * 0.02,
+                            f"{v:.2f}x",
+                            color="white",
+                            ha="center",
+                            va="bottom",
+                            fontsize=8,
+                            fontweight="bold",
+                        )
+                    ax_s.axhline(1.0, color="#ffd166", ls="--", lw=1.2, alpha=0.8)
+                    ax_s.set_xticks(range(len(chart_labels)))
+                    ax_s.set_xticklabels(chart_labels, rotation=20, ha="right", color="#d5cbe8", fontsize=8)
+                    ax_s.set_ylabel("Speedup vs CPU (x)", color="#c9bfe0", fontsize=9)
+                    ax_s.set_title("Speedup vs CPU Baseline", color="white", fontsize=10)
+                    ax_s.tick_params(colors="#d5cbe8", labelsize=8)
+                    ax_s.grid(axis="y", alpha=0.18, color="#8f78b8")
+                    for sp_name in ["top", "right"]:
+                        ax_s.spines[sp_name].set_visible(False)
+                    for sp_name in ["bottom", "left"]:
+                        ax_s.spines[sp_name].set_color("#463363")
+
+                plt.tight_layout()
+                st.pyplot(fig_b, use_container_width=True)
+                plt.close(fig_b)
 
     st.markdown("---")
     st.markdown("#### BigQuery NDJSON Warehouse Export")

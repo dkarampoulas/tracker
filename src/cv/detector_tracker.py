@@ -13,6 +13,12 @@ from typing import Any
 import cv2
 import numpy as np
 
+from src.cv.accelerator import (
+    export_yolo_to_onnx,
+    probe_hardware,
+    validate_fp16_model_safety,
+)
+
 logger = logging.getLogger(__name__)
 
 # COCO class IDs for yolo11n-seg.pt
@@ -494,23 +500,37 @@ class KalmanBallTracker:
 
 
 class FootballDetectorTracker:
-    """Dual-model soccer detector (fine-tuned player/ball/ref + YOLO11n-seg contours) with ByteTrack."""
+    """Dual-model soccer detector (fine-tuned player/ball/ref + optional YOLO11n-seg contours) with ByteTrack."""
 
     def __init__(
         self,
-        seg_model_path: str = "data/models/yolo11n-seg.pt",
+        seg_model_path: str | None = "data/models/yolo11n-seg.pt",
         player_model_path: str | None = "data/models/football-player-detection.pt",
         imgsz: int = 960,
         conf: float = 0.22,
         use_fine_tuned_player: bool = True,
         device: str = "auto",
+        backend: str = "pytorch",
+        precision: str = "auto",
+        extract_contours: bool = False,
     ) -> None:
         self.seg_model_path = seg_model_path
         self.player_model_path = player_model_path
         self.imgsz = int(imgsz)
         self.conf = float(conf)
         self.use_fine_tuned_player = bool(use_fine_tuned_player)
-        self.device = _resolve_device(device)
+        self.extract_contours = bool(extract_contours)
+
+        self.hardware_profile = probe_hardware(
+            preferred_device=device,
+            preferred_precision=precision,
+        )
+        self.device = self.hardware_profile.recommended_device
+        self.precision = self.hardware_profile.recommended_precision
+        self._requested_backend = (backend or "pytorch").strip().lower()
+        self.backend = "pytorch"
+        self._use_half = self.precision == "fp16" and self.device.startswith("cuda")
+        self._fp16_checked = False
 
         self.seg_model: Any = None
         self.player_model: Any = None
@@ -528,25 +548,64 @@ class FootballDetectorTracker:
     def _load_models(self) -> None:
         from ultralytics import YOLO
 
-        # Load fine-tuned broadcast soccer detector first if enabled & present
+        # Load fine-tuned broadcast soccer detector first if enabled and present
         if self.use_fine_tuned_player and self.player_model_path:
             pm_path = Path(self.player_model_path)
             if pm_path.exists():
-                try:
-                    loader_path = _to_loader_path(self.player_model_path)
-                    self.player_model = YOLO(loader_path)
+                if self._requested_backend == "onnx":
+                    try:
+                        onnx_path = export_yolo_to_onnx(
+                            self.player_model_path,
+                            imgsz=self.imgsz,
+                            half=False,
+                        )
+                        onnx_loader = _to_loader_path(onnx_path)
+                        self.player_model = YOLO(onnx_loader, task="detect")
+                        self.backend = "onnx"
+                        self.precision = "fp32"
+                        self._use_half = False
+                        if (
+                            self.device.startswith("cuda")
+                            and "CUDAExecutionProvider" not in self.hardware_profile.ort_providers
+                        ):
+                            logger.warning(
+                                "ONNX Runtime CUDAExecutionProvider unavailable (providers=%s); using CPU.",
+                                self.hardware_profile.ort_providers,
+                            )
+                            self.device = "cpu"
+                        logger.info("Loaded ONNX player detector: %s (device=%s)", onnx_loader, self.device)
+                    except Exception as exc:
+                        logger.warning(
+                            "ONNX export/load failed for %s (%s); falling back to PyTorch.",
+                            self.player_model_path,
+                            exc,
+                        )
+                        self.player_model = None
+                        self.backend = "pytorch"
+
+                if self.player_model is None:
+                    try:
+                        loader_path = _to_loader_path(self.player_model_path)
+                        self.player_model = YOLO(loader_path)
+                        self.backend = "pytorch"
+                        logger.info("Loaded fine-tuned player detector: %s", loader_path)
+                    except Exception as exc:
+                        logger.warning("Failed to load fine-tuned player model %s: %s", self.player_model_path, exc)
+                        self.player_model = None
+
+                if self.player_model is not None:
                     names = getattr(self.player_model, "names", None)
                     if isinstance(names, dict) and names:
                         self._ft_class_map = {int(k): str(v).strip().lower() for k, v in names.items()}
-                    logger.info("Loaded fine-tuned player detector: %s (classes=%s)", loader_path, self._ft_class_map)
-                except Exception as exc:
-                    logger.warning("Failed to load fine-tuned player model %s: %s", self.player_model_path, exc)
-                    self.player_model = None
+                    logger.info("Player detector classes: %s", self._ft_class_map)
             else:
                 logger.warning("Fine-tuned player model not found at %s", self.player_model_path)
 
-        # Load YOLO11n-seg for instance masks (and fallback person/ball detection)
-        if self.seg_model_path:
+        # Skip loading yolo11n-seg when contours are disabled and fine-tuned detector is active
+        need_seg = self.extract_contours or self.player_model is None
+        if not need_seg:
+            logger.info("Skipping segmentation model load (extract_contours=False, fine-tuned detector active).")
+        elif self.seg_model_path:
             try:
                 seg_p = Path(self.seg_model_path)
                 if seg_p.parent and str(seg_p.parent) != ".":
@@ -564,6 +623,21 @@ class FootballDetectorTracker:
 
         if self.seg_model is None and self.player_model is None:
             raise RuntimeError("Neither segmentation model nor fine-tuned player model could be loaded.")
+
+    def hardware_info(self) -> dict[str, Any]:
+        """Return active inference hardware, backend, and precision settings."""
+        return {
+            "device": self.device,
+            "device_name": self.hardware_profile.device_name,
+            "backend": self.backend,
+            "precision": self.precision,
+            "use_half": bool(self._use_half),
+            "imgsz": self.imgsz,
+            "extract_contours": self.extract_contours,
+            "recommended_batch_size": self.hardware_profile.recommended_batch_size,
+            "vram_total_mb": self.hardware_profile.vram_total_mb,
+            "ort_providers": list(self.hardware_profile.ort_providers),
+        }
 
     @staticmethod
     def _build_tracker() -> Any:
@@ -609,6 +683,39 @@ class FootballDetectorTracker:
             self.tracker = self._build_tracker()
         self.ball_tracker.reset()
 
+    def _maybe_validate_fp16(self, model: Any, sample_frame: np.ndarray, conf: float) -> None:
+        """Validate FP16 inference safety once on CUDA PyTorch before committing to half precision."""
+        if (
+            self.backend == "pytorch"
+            and self._use_half
+            and self.device.startswith("cuda")
+            and not self._fp16_checked
+        ):
+            self._fp16_checked = True
+            safe = validate_fp16_model_safety(
+                model,
+                sample_frame,
+                self.device,
+                imgsz=self.imgsz,
+                conf=conf,
+            )
+            if not safe:
+                logger.warning(
+                    "FP16 safety validation failed on %s; locking detector to FP32.",
+                    self.device,
+                )
+                self._use_half = False
+                self.precision = "fp32"
+
+    def _clear_cuda_cache_safe(self) -> None:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
     def _predict_safe(
         self,
         model: Any,
@@ -616,13 +723,17 @@ class FootballDetectorTracker:
         conf: float,
         classes: list[int] | None = None,
     ) -> Any:
-        """Run YOLO inference with graceful single fallback from CUDA to CPU on runtime error."""
+        """Run YOLO inference with one-time FP16 safety validation and CUDA->CPU fallback."""
+        self._maybe_validate_fp16(model, frame_bgr, conf)
+
         kwargs: dict[str, Any] = {
             "imgsz": self.imgsz,
             "conf": conf,
             "verbose": False,
             "device": self.device,
         }
+        if self.backend == "pytorch":
+            kwargs["half"] = self._use_half
         if classes is not None:
             kwargs["classes"] = classes
 
@@ -632,31 +743,21 @@ class FootballDetectorTracker:
             if self.device != "cpu":
                 logger.warning("YOLO inference failed on %s (%s); falling back to CPU.", self.device, exc)
                 self.device = "cpu"
-                try:
-                    import torch
-
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                except Exception:
-                    pass
+                self._use_half = False
+                self.precision = "fp32"
+                self._clear_cuda_cache_safe()
                 kwargs["device"] = "cpu"
+                if "half" in kwargs:
+                    kwargs["half"] = False
                 return model.predict(frame_bgr, **kwargs)[0]
             raise
 
-    def _extract_seg_outputs(
+    def _parse_seg_result(
         self,
-        frame_bgr: np.ndarray,
+        result: Any,
+        frame_shape: tuple[int, ...],
     ) -> tuple[list[dict[str, Any]], list[tuple[float, float, float, float]]]:
-        """Run yolo11n-seg and return (person_dicts_with_masks, ball_boxes)."""
-        if self.seg_model is None:
-            return [], []
-
-        result = self._predict_safe(
-            self.seg_model,
-            frame_bgr,
-            conf=min(self.conf, 0.20),
-            classes=[_COCO_PERSON_CLS, _COCO_SPORTS_BALL_CLS],
-        )
+        """Parse one yolo11n-seg result into (person_dicts_with_masks, ball_boxes)."""
         boxes = result.boxes
         if boxes is None or len(boxes) == 0:
             return [], []
@@ -669,7 +770,7 @@ class FootballDetectorTracker:
         persons: list[dict[str, Any]] = []
         balls: list[tuple[float, float, float, float]] = []
 
-        frame_h, frame_w = frame_bgr.shape[:2]
+        frame_w = int(frame_shape[1])
         max_ball_dim = max(65.0, 0.06 * frame_w)
 
         for i in range(len(xyxy)):
@@ -697,20 +798,28 @@ class FootballDetectorTracker:
 
         return persons, balls
 
-    def _extract_ft_outputs(
+    def _extract_seg_outputs(
         self,
         frame_bgr: np.ndarray,
     ) -> tuple[list[dict[str, Any]], list[tuple[float, float, float, float]]]:
-        """Run fine-tuned football-player-detection model and return (human_dicts, ball_boxes)."""
-        if self.player_model is None:
+        """Run yolo11n-seg and return (person_dicts_with_masks, ball_boxes)."""
+        if self.seg_model is None or (not self.extract_contours and self.player_model is not None):
             return [], []
 
         result = self._predict_safe(
-            self.player_model,
+            self.seg_model,
             frame_bgr,
-            conf=min(self.conf, 0.18),
-            classes=None,
+            conf=min(self.conf, 0.20),
+            classes=[_COCO_PERSON_CLS, _COCO_SPORTS_BALL_CLS],
         )
+        return self._parse_seg_result(result, frame_bgr.shape)
+
+    def _parse_ft_result(
+        self,
+        result: Any,
+        frame_shape: tuple[int, ...],
+    ) -> tuple[list[dict[str, Any]], list[tuple[float, float, float, float]]]:
+        """Parse one fine-tuned player detector result into (human_dicts, ball_boxes)."""
         boxes = result.boxes
         if boxes is None or len(boxes) == 0:
             return [], []
@@ -721,7 +830,7 @@ class FootballDetectorTracker:
 
         humans: list[dict[str, Any]] = []
         balls: list[tuple[float, float, float, float]] = []
-        frame_h, frame_w = frame_bgr.shape[:2]
+        frame_w = int(frame_shape[1])
         max_ball_dim = max(65.0, 0.06 * frame_w)
 
         for i in range(len(xyxy)):
@@ -757,6 +866,22 @@ class FootballDetectorTracker:
         humans = _nms_xyxy(humans, iou_threshold=0.65)
         return humans, balls
 
+    def _extract_ft_outputs(
+        self,
+        frame_bgr: np.ndarray,
+    ) -> tuple[list[dict[str, Any]], list[tuple[float, float, float, float]]]:
+        """Run fine-tuned football-player-detection model and return (human_dicts, ball_boxes)."""
+        if self.player_model is None:
+            return [], []
+
+        result = self._predict_safe(
+            self.player_model,
+            frame_bgr,
+            conf=min(self.conf, 0.18),
+            classes=None,
+        )
+        return self._parse_ft_result(result, frame_bgr.shape)
+
     @staticmethod
     def _match_mask_polygon(
         bbox_xyxy: tuple[float, float, float, float],
@@ -776,24 +901,16 @@ class FootballDetectorTracker:
                 best_poly = poly
         return best_poly
 
-    def process_frame(self, frame_bgr: np.ndarray) -> dict[str, Any]:
-        """Detect, track, extract silhouette contours, and Kalman-track the ball for one BGR frame."""
+    def _postprocess_frame(
+        self,
+        frame_bgr: np.ndarray,
+        seg_persons: list[dict[str, Any]],
+        seg_balls: list[tuple[float, float, float, float]],
+        ft_persons: list[dict[str, Any]],
+        ft_balls: list[tuple[float, float, float, float]],
+    ) -> dict[str, Any]:
+        """Fuse detections, update ByteTrack and Kalman ball tracker, and optionally build contours."""
         import supervision as sv
-
-        if frame_bgr is None or frame_bgr.size == 0:
-            ball_box, ball_center, is_interp = self.ball_tracker.update(None)
-            return {
-                "players": [],
-                "ball": {
-                    "bbox_xyxy": ball_box,
-                    "center_px": ball_center,
-                    "is_interpolated": is_interp,
-                },
-                "ball_candidates": [],
-            }
-
-        seg_persons, seg_balls = self._extract_seg_outputs(frame_bgr)
-        ft_persons, ft_balls = self._extract_ft_outputs(frame_bgr)
 
         # Primary human detections: fine-tuned soccer detector (better recall + GK/REF hints)
         if ft_persons:
@@ -845,14 +962,17 @@ class FootballDetectorTracker:
                 )
                 role_hint = _CLS_ID_TO_ROLE.get(t_cls, None)
 
-                matched_poly = self._match_mask_polygon(bbox_xyxy, seg_persons, iou_threshold=0.35)
-                contour_px = _extract_player_contour(
-                    frame_bgr,
-                    bbox_xyxy,
-                    matched_mask_xy=matched_poly,
-                    eps=2.0,
-                    min_points=6,
-                )
+                if self.extract_contours:
+                    matched_poly = self._match_mask_polygon(bbox_xyxy, seg_persons, iou_threshold=0.35)
+                    contour_px = _extract_player_contour(
+                        frame_bgr,
+                        bbox_xyxy,
+                        matched_mask_xy=matched_poly,
+                        eps=2.0,
+                        min_points=6,
+                    )
+                else:
+                    contour_px = []
 
                 players_out.append(
                     {
@@ -877,3 +997,91 @@ class FootballDetectorTracker:
             },
             "ball_candidates": ball_candidates,
         }
+
+    def process_frame(self, frame_bgr: np.ndarray) -> dict[str, Any]:
+        """Detect, track, optionally extract contours, and Kalman-track the ball for one BGR frame."""
+        if frame_bgr is None or frame_bgr.size == 0:
+            ball_box, ball_center, is_interp = self.ball_tracker.update(None)
+            return {
+                "players": [],
+                "ball": {
+                    "bbox_xyxy": ball_box,
+                    "center_px": ball_center,
+                    "is_interpolated": is_interp,
+                },
+                "ball_candidates": [],
+            }
+
+        seg_persons, seg_balls = self._extract_seg_outputs(frame_bgr)
+        ft_persons, ft_balls = self._extract_ft_outputs(frame_bgr)
+        return self._postprocess_frame(frame_bgr, seg_persons, seg_balls, ft_persons, ft_balls)
+
+    def process_batch(self, frames_bgr: list[np.ndarray]) -> list[dict[str, Any]]:
+        """Run batched detector inference while updating trackers sequentially in exact frame order."""
+        if not frames_bgr:
+            return []
+        if len(frames_bgr) == 1:
+            return [self.process_frame(frames_bgr[0])]
+
+        if any(f is None or f.size == 0 for f in frames_bgr):
+            return [self.process_frame(f) for f in frames_bgr]
+
+        # Static-batch ONNX exports (dynamic=False) must execute sequentially.
+        if self.backend == "onnx":
+            return [self.process_frame(f) for f in frames_bgr]
+
+        probe_model = self.player_model if self.player_model is not None else self.seg_model
+        if probe_model is not None:
+            self._maybe_validate_fp16(probe_model, frames_bgr[0], min(self.conf, 0.18))
+
+        try:
+            ft_results: list[Any] | None = None
+            if self.player_model is not None:
+                ft_kwargs: dict[str, Any] = {
+                    "imgsz": self.imgsz,
+                    "conf": min(self.conf, 0.18),
+                    "device": self.device,
+                    "verbose": False,
+                }
+                if self.backend == "pytorch":
+                    ft_kwargs["half"] = self._use_half
+                ft_results = self.player_model.predict(frames_bgr, **ft_kwargs)
+
+            seg_results: list[Any] | None = None
+            if self.seg_model is not None and (self.extract_contours or self.player_model is None):
+                seg_kwargs: dict[str, Any] = {
+                    "imgsz": self.imgsz,
+                    "conf": min(self.conf, 0.20),
+                    "classes": [_COCO_PERSON_CLS, _COCO_SPORTS_BALL_CLS],
+                    "device": self.device,
+                    "verbose": False,
+                }
+                if self.backend == "pytorch":
+                    seg_kwargs["half"] = self._use_half
+                seg_results = self.seg_model.predict(frames_bgr, **seg_kwargs)
+        except RuntimeError as exc:
+            logger.warning(
+                "Batched YOLO inference failed (batch=%d, device=%s): %s; falling back to single-frame.",
+                len(frames_bgr),
+                self.device,
+                exc,
+            )
+            self._clear_cuda_cache_safe()
+            return [self.process_frame(f) for f in frames_bgr]
+
+        outputs: list[dict[str, Any]] = []
+        for idx, frame in enumerate(frames_bgr):
+            if ft_results is not None and idx < len(ft_results):
+                ft_persons, ft_balls = self._parse_ft_result(ft_results[idx], frame.shape)
+            else:
+                ft_persons, ft_balls = [], []
+
+            if seg_results is not None and idx < len(seg_results):
+                seg_persons, seg_balls = self._parse_seg_result(seg_results[idx], frame.shape)
+            else:
+                seg_persons, seg_balls = [], []
+
+            outputs.append(
+                self._postprocess_frame(frame, seg_persons, seg_balls, ft_persons, ft_balls)
+            )
+        return outputs

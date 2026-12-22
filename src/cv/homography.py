@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from src.config import PITCH_32_VERTICES_M, PITCH_LENGTH_M, PITCH_WIDTH_M
+from src.cv.accelerator import export_yolo_to_onnx, probe_hardware
 
 logger = logging.getLogger(__name__)
 
@@ -129,15 +130,6 @@ def _is_valid_homography(H: np.ndarray | None, frame_shape: tuple[int, int] | No
     return 20.0 <= area <= 25000.0
 
 
-def _resolve_device() -> str:
-    try:
-        import torch
-
-        return "cuda:0" if torch.cuda.is_available() else "cpu"
-    except Exception:
-        return "cpu"
-
-
 class PitchHomographyEstimator:
     """Estimates px <-> meters homography via 32-keypoint YOLO-pose, LK flow, or trapezoid fallback."""
 
@@ -148,12 +140,26 @@ class PitchHomographyEstimator:
         keypoint_conf: float = 0.50,
         ema_alpha: float = 0.35,
         fixed_homography: np.ndarray | None = None,
+        device: str = "auto",
+        backend: str = "pytorch",
+        precision: str = "auto",
+        imgsz: int = 640,
     ) -> None:
         self.pitch_model_path = pitch_model_path
         self.keyframe_stride = max(1, int(keyframe_stride))
         self.keypoint_conf = float(keypoint_conf)
         self.ema_alpha = float(np.clip(ema_alpha, 0.05, 1.0))
-        self.device = _resolve_device()
+        self.imgsz = int(imgsz)
+
+        self.hardware_profile = probe_hardware(
+            preferred_device=device,
+            preferred_precision=precision,
+        )
+        self.device = self.hardware_profile.recommended_device
+        self.precision = self.hardware_profile.recommended_precision
+        self._requested_backend = (backend or "pytorch").strip().lower()
+        self.backend = "pytorch"
+        self._use_half = self.precision == "fp16" and self.device.startswith("cuda")
 
         self._pitch_model: Any = None
         self._H: np.ndarray | None = None
@@ -169,15 +175,48 @@ class PitchHomographyEstimator:
         elif self.pitch_model_path:
             pm_path = Path(self.pitch_model_path)
             if pm_path.exists():
-                try:
-                    from ultralytics import YOLO
+                from ultralytics import YOLO
 
-                    loader_path = _to_loader_path(self.pitch_model_path)
-                    self._pitch_model = YOLO(loader_path)
-                    logger.info("Loaded pitch pose model: %s", loader_path)
-                except Exception as exc:
-                    logger.warning("Failed to load pitch pose model %s: %s", self.pitch_model_path, exc)
-                    self._pitch_model = None
+                if self._requested_backend == "onnx":
+                    try:
+                        onnx_path = export_yolo_to_onnx(
+                            self.pitch_model_path,
+                            imgsz=self.imgsz,
+                            half=False,
+                        )
+                        onnx_loader = _to_loader_path(onnx_path)
+                        self._pitch_model = YOLO(onnx_loader, task="pose")
+                        self.backend = "onnx"
+                        self.precision = "fp32"
+                        self._use_half = False
+                        if (
+                            self.device.startswith("cuda")
+                            and "CUDAExecutionProvider" not in self.hardware_profile.ort_providers
+                        ):
+                            logger.warning(
+                                "ONNX Runtime CUDAExecutionProvider unavailable (providers=%s); using CPU.",
+                                self.hardware_profile.ort_providers,
+                            )
+                            self.device = "cpu"
+                        logger.info("Loaded ONNX pitch pose model: %s (device=%s)", onnx_loader, self.device)
+                    except Exception as exc:
+                        logger.warning(
+                            "ONNX export/load failed for pitch model %s (%s); falling back to PyTorch.",
+                            self.pitch_model_path,
+                            exc,
+                        )
+                        self._pitch_model = None
+                        self.backend = "pytorch"
+
+                if self._pitch_model is None:
+                    try:
+                        loader_path = _to_loader_path(self.pitch_model_path)
+                        self._pitch_model = YOLO(loader_path)
+                        self.backend = "pytorch"
+                        logger.info("Loaded pitch pose model: %s", loader_path)
+                    except Exception as exc:
+                        logger.warning("Failed to load pitch pose model %s: %s", self.pitch_model_path, exc)
+                        self._pitch_model = None
             else:
                 logger.warning("Pitch pose model not found at %s; will use fallback trapezoid.", self.pitch_model_path)
 
@@ -266,23 +305,34 @@ class PitchHomographyEstimator:
         if self._pitch_model is None:
             return None, 0
 
+        kwargs: dict[str, Any] = {
+            "imgsz": self.imgsz,
+            "conf": 0.25,
+            "verbose": False,
+            "device": self.device,
+        }
+        if self.backend == "pytorch":
+            kwargs["half"] = self._use_half
+
         try:
-            result = self._pitch_model.predict(
-                frame_bgr,
-                conf=0.25,
-                verbose=False,
-                device=self.device,
-            )[0]
+            result = self._pitch_model.predict(frame_bgr, **kwargs)[0]
         except RuntimeError as exc:
             if self.device != "cpu":
                 logger.warning("Pitch model failed on %s (%s); falling back to CPU.", self.device, exc)
                 self.device = "cpu"
-                result = self._pitch_model.predict(
-                    frame_bgr,
-                    conf=0.25,
-                    verbose=False,
-                    device="cpu",
-                )[0]
+                self._use_half = False
+                self.precision = "fp32"
+                try:
+                    import torch
+
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                kwargs["device"] = "cpu"
+                if "half" in kwargs:
+                    kwargs["half"] = False
+                result = self._pitch_model.predict(frame_bgr, **kwargs)[0]
             else:
                 raise
 

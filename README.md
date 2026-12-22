@@ -147,6 +147,23 @@ Operational metrics for the selected `hgb_raw` model:
 - Penalty slice check (`n=15` test penalties): predicted mean xG `0.7762` vs StatsBomb reference `0.7835`
 - Top permutation-importance features (test Log-Loss delta, all non-negative): `goal_angle_deg` (`+0.03208`), `gk_distance_m` (`+0.02115`), `defenders_in_cone` (`+0.01189`), `closest_defender_m` (`+0.01133`), `is_header` (`+0.00163`), `gk_distance_missing` (`+0.00051`), `distance_m` (`+0.00024`).
 
+## Hardware Acceleration & GTX 1650 Benchmarks
+
+`src/cv/accelerator.py` provides CUDA/cuDNN DLL registration for Windows `onnxruntime-gpu`, Turing GTX 16xx (`1630`/`1650`/`1660`) FP16 overflow guarding with empirical finiteness validation, ONNX export, and batched YOLO inference (`process_batch`). Because the HUD uses minimal under-foot arcs rather than body polygons, `FootballDetectorTracker` defaults to `extract_contours=False`, skipping the redundant `yolo11n-seg.pt` pass when the fine-tuned detector is active.
+
+Measured on `NVIDIA GeForce GTX 1650` (`4096 MB` VRAM, Turing `sm_75`, `torch 2.14.1+cu126`, `onnxruntime-gpu 1.23.2`, `1920x1080` real broadcast footage `121364_0.mp4`, `36` measured frames + `4` warmup, `outputs/ml_diagnostics/gpu_benchmark.json`):
+
+| Configuration | Device | Backend | Precision | Batch | Mean Latency (ms) | Throughput (FPS) | Speedup vs CPU 640 | Mean Detections | Peak PyTorch VRAM (MB) |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| `cpu_pytorch_fp32_640` | `cpu` | `pytorch` | `fp32` | 1 | 679.0 | 1.47 | 1.00x | 20.33 | 0.0 |
+| `cpu_pytorch_fp32_960` | `cpu` | `pytorch` | `fp32` | 1 | 1144.0 | 0.87 | 0.59x | 22.81 | 0.0 |
+| `cuda_pytorch_640` | `cuda:0` | `pytorch` | `fp32` | 1 | **73.7** | **13.57** | **9.21x** | 20.33 | 330.7 |
+| `cuda_pytorch_960_b1` | `cuda:0` | `pytorch` | `fp32` | 1 | 145.6 | 6.87 | 4.66x | 22.81 | 408.3 |
+| `cuda_pytorch_960_b4` | `cuda:0` | `pytorch` | `fp32` | 4 | 138.5 | 7.22 | 4.90x (8.26x vs CPU 960) | 22.81 | 845.4 |
+| `onnx_runtime_640` | `cuda:0` | `onnx` | `fp32` | 1 | 120.3 | 8.32 | 5.65x | 20.33 | 6.1 |
+
+Exact detection parity (`20.33` at `640p`, `22.81` at `960p`) holds across CPU, CUDA PyTorch, and ONNX Runtime `CUDAExecutionProvider`.
+
 ## Usage & CLI Reference (Windows PowerShell)
 
 Setup environment:
@@ -181,7 +198,10 @@ Common commands:
 # 7. Launch the 6-tab Streamlit analytics dashboard
 .\.venv\Scripts\streamlit.exe run app.py
 
-# 8. Run automated pytest verification suite
+# 8. Run hardware inference benchmark (CPU vs CUDA vs ONNX Runtime)
+.\.venv\Scripts\python.exe main.py benchmark --video data/videos/121364_0.mp4 --frames 36 --warmup 4
+
+# 9. Run automated pytest verification suite
 .\.venv\Scripts\pytest.exe -v
 ```
 

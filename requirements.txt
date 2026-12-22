@@ -1,8 +1,14 @@
-﻿# Core computer vision and tracking
+﻿# NVIDIA CUDA 12.6 GPU Acceleration Setup (optional, run in your venv):
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+#   pip uninstall -y onnxruntime; pip install onnxruntime-gpu
+
+# Core computer vision and tracking
 ultralytics>=8.3.0
 supervision>=0.25.0
 torch>=2.1.0
 torchvision>=0.16.0
+onnx>=1.16.0
+onnxruntime>=1.19.0
 opencv-python>=4.10.0
 
 # Scientific computing and machine learning

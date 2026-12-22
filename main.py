@@ -5,6 +5,7 @@ Usage:
     .\.venv\Scripts\python.exe main.py generate-showcase
     .\.venv\Scripts\python.exe main.py analyze --video data/videos/0bfacc_0.mp4 --max-frames 200
     .\.venv\Scripts\python.exe main.py live --source screen --region 0,0,1280,720
+    .\.venv\Scripts\python.exe main.py benchmark --video data/videos/121364_0.mp4 --frames 36
     .\.venv\Scripts\python.exe main.py export-warehouse --summary outputs/pl_4phase_summary.json
     .\.venv\Scripts\python.exe main.py run-all --max-frames 200
 """
@@ -41,6 +42,28 @@ logger = logging.getLogger("pl_tracker")
 def _progress_logger(done: int, total: int, msg: str) -> None:
     if done == 1 or done == total or done % 25 == 0:
         logger.info("Progress [%d/%d]: %s", done, total, msg)
+
+
+def _add_hardware_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--device", default="auto", help="Inference device (auto, cuda:0, cpu)")
+    subparser.add_argument(
+        "--backend",
+        default="pytorch",
+        choices=["pytorch", "onnx"],
+        help="Inference backend (pytorch or onnx)",
+    )
+    subparser.add_argument(
+        "--precision",
+        default="auto",
+        choices=["auto", "fp16", "fp32"],
+        help="Inference precision (auto, fp16, fp32)",
+    )
+    subparser.add_argument(
+        "--batch-size",
+        type=int,
+        default=0,
+        help="Mini-batch size for offline YOLO detection (0 = auto)",
+    )
 
 
 def cmd_fetch_and_train(args: argparse.Namespace) -> None:
@@ -86,11 +109,15 @@ def cmd_analyze(args: argparse.Namespace) -> None:
 
     analyzer = MatchVideoAnalyzer()
     logger.info(
-        "Analyzing %s -> %s (max_frames=%s, calib=%s)",
+        "Analyzing %s -> %s (max_frames=%s, calib=%s, device=%s, backend=%s, precision=%s, batch_size=%d)",
         video_p,
         output_video,
         args.max_frames,
         args.calib_json,
+        args.device,
+        args.backend,
+        args.precision,
+        args.batch_size,
     )
     summary = analyzer.analyze_video(
         video_path=str(video_p.as_posix()),
@@ -101,11 +128,16 @@ def cmd_analyze(args: argparse.Namespace) -> None:
         calib_json_path=args.calib_json,
         use_fine_tuned_player=not args.no_fine_tuned_player,
         progress_cb=_progress_logger,
+        device=args.device,
+        backend=args.backend,
+        precision=args.precision,
+        batch_size=args.batch_size,
     )
     kpis = summary["kpis"]
     meta = summary["metadata"]
+    hw = meta.get("hardware", {})
     logger.info(
-        "Done %s | mode=%s | frames=%d -> %d (replays=%d) | shots=%d | set_pieces=%d | mistakes=%d | peak_ball=%.1f km/h",
+        "Done %s | mode=%s | frames=%d -> %d (replays=%d) | shots=%d | set_pieces=%d | mistakes=%d | peak_ball=%.1f km/h | hw=%s/%s/%s b=%s %.2f fps",
         output_video,
         meta["mode"],
         meta["total_source_frames"],
@@ -115,6 +147,11 @@ def cmd_analyze(args: argparse.Namespace) -> None:
         kpis["set_pieces_detected"],
         kpis["total_mistakes"],
         kpis["peak_ball_speed_kmh"],
+        hw.get("device", args.device),
+        hw.get("backend", args.backend),
+        hw.get("precision", args.precision),
+        hw.get("batch_size", args.batch_size),
+        float(hw.get("processing_fps", 0.0)),
     )
 
 
@@ -126,14 +163,20 @@ def cmd_live(args: argparse.Namespace) -> None:
         detect_every=args.detect_every,
         imgsz=args.imgsz,
         use_fine_tuned_player=args.use_fine_tuned_player,
+        device=args.device,
+        backend=args.backend,
+        precision=args.precision,
     )
     logger.info(
-        "Starting live capture (source=%s, region=%s, detect_every=%d, imgsz=%d, headless=%s)",
+        "Starting live capture (source=%s, region=%s, detect_every=%d, imgsz=%d, headless=%s, device=%s, backend=%s, precision=%s)",
         args.source,
         region,
         args.detect_every,
         args.imgsz,
         args.headless,
+        args.device,
+        args.backend,
+        args.precision,
     )
     engine.run(
         source=args.source,
@@ -144,6 +187,82 @@ def cmd_live(args: argparse.Namespace) -> None:
         output_video_path=args.out_video,
     )
     logger.info("Live capture session ended")
+
+
+def cmd_benchmark(args: argparse.Namespace) -> None:
+    from src.cv.accelerator import run_hardware_benchmark
+
+    logger.info(
+        "Running hardware inference benchmark on %s (frames=%d, warmup=%d, imgsz_fast=%d, imgsz_hq=%d)",
+        args.video,
+        args.frames,
+        args.warmup,
+        args.imgsz_fast,
+        args.imgsz_hq,
+    )
+    report = run_hardware_benchmark(
+        video_path=args.video,
+        num_frames=args.frames,
+        warmup_frames=args.warmup,
+        imgsz_fast=args.imgsz_fast,
+        imgsz_hq=args.imgsz_hq,
+        output_json=args.out_json,
+    )
+    raw_results = report.get("results") or report.get("benchmarks") or report.get("configs") or {}
+    if isinstance(raw_results, dict):
+        rows = [{"config": k, **v} for k, v in raw_results.items() if isinstance(v, dict)]
+    else:
+        rows = list(raw_results)
+    logger.info(
+        "%-24s %-8s %-8s %10s %8s %9s %9s",
+        "Config",
+        "Device",
+        "Backend",
+        "Latency ms",
+        "FPS",
+        "Speedup",
+        "VRAM MB",
+    )
+    for row in rows:
+        cfg_name = str(
+            row.get("config")
+            or row.get("name")
+            or row.get("label")
+            or f"{row.get('device', '?')}_{row.get('backend', '?')}"
+        )
+        dev = str(row.get("device", "-"))
+        back = str(row.get("backend", "-"))
+        lat = row.get("mean_ms")
+        if lat is None:
+            lat = row.get("latency_ms")
+        fps_v = row.get("fps")
+        if fps_v is None:
+            fps_v = row.get("throughput_fps")
+        spd = row.get("speedup_vs_cpu_640")
+        if spd is None:
+            spd = row.get("speedup_vs_cpu_960")
+        if spd is None:
+            spd = row.get("speedup_vs_cpu")
+        if spd is None:
+            spd = row.get("speedup")
+        vram = row.get("peak_vram_mb")
+        if vram is None:
+            vram = row.get("vram_mb")
+        lat_s = f"{float(lat):.1f}" if lat is not None else "-"
+        fps_s = f"{float(fps_v):.2f}" if fps_v is not None else "-"
+        spd_s = f"{float(spd):.2f}x" if spd is not None else "-"
+        vram_s = f"{float(vram):.1f}" if vram is not None else "-"
+        logger.info(
+            "%-24s %-8s %-8s %10s %8s %9s %9s",
+            cfg_name[:24],
+            dev[:8],
+            back[:8],
+            lat_s,
+            fps_s,
+            spd_s,
+            vram_s,
+        )
+    logger.info("Saved benchmark JSON to %s", args.out_json)
 
 
 def cmd_export_warehouse(args: argparse.Namespace) -> None:
@@ -222,6 +341,10 @@ def cmd_run_all(args: argparse.Namespace) -> None:
         max_frames=None,
         calib_json_path=str(showcase_calib.as_posix()),
         progress_cb=_progress_logger,
+        device=args.device,
+        backend=args.backend,
+        precision=args.precision,
+        batch_size=args.batch_size,
     )
     logger.info(
         "4-phase summary | shots=%d | replays=%d | set_pieces=%d | mistakes=%d | poss=%s | xG=%s",
@@ -244,6 +367,10 @@ def cmd_run_all(args: argparse.Namespace) -> None:
         calib_json_path=None,
         use_fine_tuned_player=not args.no_fine_tuned_player,
         progress_cb=_progress_logger,
+        device=args.device,
+        backend=args.backend,
+        precision=args.precision,
+        batch_size=args.batch_size,
     )
     logger.info(
         "Real match summary | frames=%d -> %d | players=%d | poss=%s | avg_line_h=%.1fm | avg_width=%.1fm | peak_ball=%.1f km/h",
@@ -286,6 +413,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--max-frames", type=int, default=None)
     p_an.add_argument("--calib-json", default=None)
     p_an.add_argument("--no-fine-tuned-player", action="store_true")
+    _add_hardware_args(p_an)
     p_an.set_defaults(func=cmd_analyze)
 
     p_live = sub.add_parser(
@@ -300,7 +428,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_live.add_argument("--headless", action="store_true")
     p_live.add_argument("--out-video", default=None)
     p_live.add_argument("--use-fine-tuned-player", action="store_true")
+    _add_hardware_args(p_live)
     p_live.set_defaults(func=cmd_live)
+
+    p_bench = sub.add_parser(
+        "benchmark",
+        help="Benchmark CPU vs CUDA / ONNX inference throughput and latency",
+    )
+    p_bench.add_argument("--video", default="data/videos/121364_0.mp4")
+    p_bench.add_argument("--frames", type=int, default=36)
+    p_bench.add_argument("--warmup", type=int, default=4)
+    p_bench.add_argument("--imgsz-fast", type=int, default=640)
+    p_bench.add_argument("--imgsz-hq", type=int, default=960)
+    p_bench.add_argument("--out-json", default="outputs/ml_diagnostics/gpu_benchmark.json")
+    p_bench.set_defaults(func=cmd_benchmark)
 
     p_wh = sub.add_parser(
         "export-warehouse",
@@ -322,6 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_all.add_argument("--max-sb-matches", type=int, default=380)
     p_all.add_argument("--force-refresh", action="store_true")
     p_all.add_argument("--no-fine-tuned-player", action="store_true")
+    _add_hardware_args(p_all)
     p_all.set_defaults(func=cmd_run_all)
 
     return parser

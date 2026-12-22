@@ -16,6 +16,8 @@ build/
 
 # Large model weights, videos, and raw downloaded datasets
 data/models/*.pt
+data/models/*.onnx
+data/models/*.engine
 !data/models/pl_xg_model.joblib
 data/videos/*.mp4
 data/videos/*.avi
@@ -32,6 +34,7 @@ outputs/*_players.csv
 outputs/live_telemetry.json
 !outputs/ml_diagnostics/ml_evaluation_report.md
 !outputs/ml_diagnostics/ml_metrics.json
+!outputs/ml_diagnostics/gpu_benchmark.json
 
 # Keep curated documentation figures
 !docs/assets/*.png

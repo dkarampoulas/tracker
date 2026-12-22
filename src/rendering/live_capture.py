@@ -249,12 +249,18 @@ class LiveMatchOverlayEngine:
         imgsz: int = 640,
         use_fine_tuned_player: bool = False,
         telemetry_json_path: str | Path = "outputs/live_telemetry.json",
+        device: str = "auto",
+        backend: str = "pytorch",
+        precision: str = "auto",
     ) -> None:
         self.team_names: dict[int, str] = dict(TEAM_NAMES_DEFAULT if team_names is None else team_names)
         self.detect_every = max(1, int(detect_every))
         self.imgsz = int(imgsz)
         self.use_fine_tuned_player = bool(use_fine_tuned_player)
         self.telemetry_json_path = Path(telemetry_json_path)
+        self.device = str(device)
+        self.backend = str(backend)
+        self.precision = str(precision)
 
     def _build_pipeline_components(self, fps: float) -> dict[str, Any]:
         xg_obj = _load_xg_predictor()
@@ -263,9 +269,17 @@ class LiveMatchOverlayEngine:
             "detector": FootballDetectorTracker(
                 imgsz=self.imgsz,
                 use_fine_tuned_player=self.use_fine_tuned_player,
+                device=self.device,
+                backend=self.backend,
+                precision=self.precision,
+                extract_contours=False,
             ),
             "classifier": JerseyTeamClassifier(),
-            "homography": PitchHomographyEstimator(),
+            "homography": PitchHomographyEstimator(
+                device=self.device,
+                backend=self.backend,
+                precision=self.precision,
+            ),
             "bio": LiveBiomechanicsAndTacticsEngine(fps=fps),
             "shot": ShotAndReplayAnalyzer(fps=fps, xg_predictor=xg_fn),
             "set_piece": SetPieceAnalyzer(fps=fps),
@@ -348,6 +362,7 @@ class LiveMatchOverlayEngine:
         latest_shot: ShotEvent | None,
         latest_set_piece: SetPieceReport | None,
         stats_eng: PlayerRatingsAndStatsAggregator,
+        hardware_info: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         eff_fps = frames_processed / elapsed_wall_s if elapsed_wall_s > 1e-6 else 0.0
         leaderboard = stats_eng.get_most_mistakes_leaderboard()
@@ -393,9 +408,13 @@ class LiveMatchOverlayEngine:
             ball_speed_kmh = 0.0
             ball_speed_mps = 0.0
 
+        hw = hardware_info or {}
         return {
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "source": source_label,
+            "device": str(hw.get("device", "cpu")),
+            "backend": str(hw.get("backend", "pytorch")),
+            "precision": str(hw.get("precision", "fp32")),
             "frames_processed": int(frames_processed),
             "effective_fps": round(eff_fps, 2),
             "mode": mode,
@@ -434,6 +453,16 @@ class LiveMatchOverlayEngine:
         sp_eng: SetPieceAnalyzer = components["set_piece"]
         stats_eng: PlayerRatingsAndStatsAggregator = components["stats"]
         hud: BroadcastHUDRenderer = components["hud"]
+
+        hw_info: dict[str, Any] = {}
+        if hasattr(detector, "hardware_info"):
+            try:
+                hw_info = dict(detector.hardware_info())
+            except Exception as exc:
+                logger.debug("detector.hardware_info() failed: %s", exc)
+        hw_info.setdefault("device", str(getattr(detector, "device", self.device)))
+        hw_info.setdefault("backend", str(getattr(detector, "backend", self.backend)))
+        hw_info.setdefault("precision", str(getattr(detector, "precision", self.precision)))
 
         writer: H264VideoWriter | None = None
         if output_video_path is not None:
@@ -663,6 +692,7 @@ class LiveMatchOverlayEngine:
                         latest_shot=latest_shot,
                         latest_set_piece=latest_set_piece,
                         stats_eng=stats_eng,
+                        hardware_info=hw_info,
                     )
                     _atomic_write_json(self.telemetry_json_path, payload)
                     final_payload = payload
@@ -689,6 +719,7 @@ class LiveMatchOverlayEngine:
                 latest_shot=latest_shot,
                 latest_set_piece=latest_set_piece,
                 stats_eng=stats_eng,
+                hardware_info=hw_info,
             )
             _atomic_write_json(self.telemetry_json_path, final_payload)
 

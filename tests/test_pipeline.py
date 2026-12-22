@@ -428,3 +428,88 @@ def test_bigquery_warehouse_ndjson_export(tmp_path: Path) -> None:
             obj = json.loads(ln)
             assert "match_id" in obj and "ingested_at" in obj
 
+
+def test_hardware_probe_and_fp16_guard() -> None:
+    from src.cv.accelerator import probe_hardware, validate_fp16_model_safety
+
+    prof = probe_hardware()
+    d = prof.to_dict()
+    assert d["recommended_device"] in ("cpu", "cuda:0") or str(d["recommended_device"]).startswith("cuda")
+    assert d["recommended_precision"] in ("fp32", "fp16")
+    assert d["recommended_batch_size"] >= 1
+    if prof.is_gtx16_fp16_risk:
+        assert prof.recommended_precision == "fp32"
+
+    # Synthetic dummy model returning NaN under half=True must fail safety check
+    class _NanHalfModel:
+        def predict(self, frame, imgsz=640, conf=0.22, device="cpu", half=False, verbose=False):
+            import types
+
+            xyxy = np.array([[np.nan, 0.0, 10.0, 10.0]] if half else [[10.0, 10.0, 30.0, 60.0], [40.0, 10.0, 60.0, 60.0]], dtype=np.float32)
+            bconf = np.array([0.9] if half else [0.9, 0.85], dtype=np.float32)
+
+            class _Arr:
+                def __init__(self, a):
+                    self._a = a
+
+                def cpu(self):
+                    return self
+
+                def numpy(self):
+                    return self._a
+
+            boxes = types.SimpleNamespace(xyxy=_Arr(xyxy), conf=_Arr(bconf))
+            return [types.SimpleNamespace(boxes=boxes)]
+
+    sample = np.zeros((320, 320, 3), dtype=np.uint8)
+    assert validate_fp16_model_safety(_NanHalfModel(), sample, device="cpu") is False
+
+
+def test_detector_batch_inference_and_contours_toggle() -> None:
+    from src.cv.detector_tracker import FootballDetectorTracker
+
+    player_pt = Path("data/models/football-player-detection.pt")
+    vid = Path("data/videos/121364_0.mp4")
+    if not player_pt.exists() or not vid.exists():
+        pytest.skip("Local player weights or sample clip not available")
+
+    cap = cv2.VideoCapture(str(vid.as_posix()))
+    frames = []
+    for _ in range(3):
+        ok, fr = cap.read()
+        if ok:
+            frames.append(fr)
+    cap.release()
+    assert len(frames) == 3
+
+    det = FootballDetectorTracker(
+        player_model_path=str(player_pt.as_posix()),
+        imgsz=640,
+        extract_contours=False,
+        device="auto",
+    )
+    assert det.seg_model is None
+    info = det.hardware_info()
+    assert "device" in info and "precision" in info and "backend" in info
+
+    outs = det.process_batch(frames)
+    assert len(outs) == 3
+    for out in outs:
+        assert "players" in out and "ball" in out
+        for pl in out["players"]:
+            assert pl["contour_px"] == []
+
+
+def test_gpu_benchmark_artifact_valid() -> None:
+    bench_path = Path("outputs/ml_diagnostics/gpu_benchmark.json")
+    if not bench_path.exists():
+        pytest.skip("GPU benchmark artifact not generated yet")
+    data = json.loads(bench_path.read_text(encoding="utf-8"))
+    assert "hardware" in data and "results" in data
+    assert len(data["results"]) >= 2
+    for _name, metrics in data["results"].items():
+        if "error" not in metrics:
+            assert metrics["fps"] > 0.0
+            assert metrics["mean_ms"] > 0.0
+
+

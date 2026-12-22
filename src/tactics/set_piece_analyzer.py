@@ -218,10 +218,10 @@ class SetPieceAnalyzer:
                             team_id=def_team,
                             metric_value=wall_distance_m,
                             metric_unit="m",
-                            title_gr="ΤΕΙΧΟΣ < 9.15m",
-                            description_gr=(
-                                f"Το τείχος βρίσκεται στα {wall_distance_m:.2f}m από την μπάλα "
-                                f"(υποχρεωτική απόσταση {FREE_KICK_WALL_MIN_M:.2f}m)."
+                            title="Wall Distance Violation (<9.15m)",
+                            description=(
+                                f"Wall positioned at {wall_distance_m:.2f} m from the ball "
+                                f"(minimum required: {FREE_KICK_WALL_MIN_M:.2f} m)."
                             ),
                             highlight_points_m=[(bx, by), (float(w_pt[0]), float(w_pt[1]))],
                         )
@@ -288,10 +288,10 @@ class SetPieceAnalyzer:
                                 team_id=def_team,
                                 metric_value=dist,
                                 metric_unit="m",
-                                title_gr="Αμαρκάριστος Επιθετικός σε Στατική Φάση",
-                                description_gr=(
-                                    f"Ο επιθετικός #{att.track_id} έμεινε ελεύθερος στα "
-                                    f"{dist:.1f}m από τον πλησιέστερο αμυντικό."
+                                title="Unmarked Set-Piece Runner",
+                                description=(
+                                    f"Attacker #{att.track_id} is free {dist:.1f} m "
+                                    f"from the nearest defender."
                                 ),
                                 highlight_points_m=[(ax, ay)],
                             )
@@ -314,10 +314,10 @@ class SetPieceAnalyzer:
                             team_id=def_team,
                             metric_value=15.0,
                             metric_unit="m",
-                            title_gr="Αμαρκάριστος Επιθετικός σε Στατική Φάση",
-                            description_gr=(
-                                f"Ο επιθετικός #{att.track_id} δεν έχει κανέναν "
-                                f"διαθέσιμο αμυντικό μαρκαρίσματος."
+                            title="Unmarked Set-Piece Runner",
+                            description=(
+                                f"Attacker #{att.track_id} has no assigned marker "
+                                f"(outnumbered defense)."
                             ),
                             highlight_points_m=[(ax, ay)],
                         )
@@ -325,7 +325,7 @@ class SetPieceAnalyzer:
 
         unmarked_attackers.sort(key=lambda item: -item["distance_m"])
 
-        # 3) Defensive box gaps (1.0m grid inside |x - gx| <= 15.0, Y ∈ [18.0, 50.0])
+        # 3) Defensive box gaps (1.0m grid inside |x - gx| <= 15.0, Y in [18.0, 50.0])
         defensive_gaps: list[dict[str, Any]] = []
         if defenders:
             if gx >= PITCH_LENGTH_M / 2.0:
@@ -372,11 +372,11 @@ class SetPieceAnalyzer:
                         responsible_player_ids=[d.track_id for d in closest_defs],
                         team_id=def_team,
                         metric_value=area_m2,
-                        metric_unit="m²",
-                        title_gr="Κενή Ζώνη στην Περιοχή",
-                        description_gr=(
-                            f"Ακάλυπτη επικίνδυνη ζώνη {area_m2:.1f}m² στην περιοχή "
-                            f"(απόσταση αμυντικών ≥ {min_def_d:.1f}m)."
+                        metric_unit="m2",
+                        title="Unguarded Penalty-Box Zone",
+                        description=(
+                            f"Open {area_m2:.1f} m2 zone inside the penalty box "
+                            f"(nearest defender >= {min_def_d:.1f} m)."
                         ),
                         highlight_points_m=[(cx, cy)],
                     )
@@ -412,10 +412,10 @@ class SetPieceAnalyzer:
                             team_id=def_team,
                             metric_value=offset,
                             metric_unit="m",
-                            title_gr="Λάθος Πλευρά Εστίας",
-                            description_gr=(
-                                f"Ο αμυντικός #{marker.track_id} βρίσκεται {offset:.1f}m πιο μακριά "
-                                f"από την εστία σε σχέση με τον επιθετικό #{att.track_id}."
+                            title="Goal-Side Marking Error",
+                            description=(
+                                f"Defender #{marker.track_id} is {offset:.1f} m farther "
+                                f"from goal than attacker #{att.track_id}."
                             ),
                             highlight_points_m=[
                                 (mx, my),
@@ -437,7 +437,7 @@ class SetPieceAnalyzer:
                     if key not in flagged_keys:
                         flagged_keys.add(key)
                         dx_m, dy_m = float(d.pitch_xy_m[0]), float(d.pitch_xy_m[1])
-                        direction_gr = "πιο ψηλά" if signed_offset > 0 else "πιο βαθιά"
+                        direction = "higher" if signed_offset > 0 else "deeper"
                         out_of_position_defenders.append(
                             {
                                 "player_id": d.track_id,
@@ -453,10 +453,10 @@ class SetPieceAnalyzer:
                                 team_id=def_team,
                                 metric_value=abs(signed_offset),
                                 metric_unit="m",
-                                title_gr="Εκτός Γραμμής Στατικής Φάσης",
-                                description_gr=(
-                                    f"Ο αμυντικός #{d.track_id} στέκεται {abs(signed_offset):.1f}m "
-                                    f"{direction_gr} από τη μέση γραμμή άμυνας ({med_depth:.1f}m)."
+                                title="Out-of-Line Set-Piece Defender",
+                                description=(
+                                    f"Defender #{d.track_id} stands {abs(signed_offset):.1f} m "
+                                    f"{direction} than the defensive line ({med_depth:.1f} m)."
                                 ),
                                 highlight_points_m=[(dx_m, dy_m)],
                             )

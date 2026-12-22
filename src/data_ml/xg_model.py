@@ -1151,7 +1151,7 @@ def _write_evaluation_report(
         lines.append("")
     lines.append("## 6. Feature Interpretability (Permutation Importance on Test Log-Loss)")
     lines.append("")
-    lines.append("| Feature | Mean Δ Log-Loss Increase | Std |")
+    lines.append("| Feature | Mean Log-Loss Delta | Std |")
     lines.append("|---|---:|---:|")
     for item in perm_imp:
         lines.append(f"| `{item['feature']}` | {item['importance_mean']:+.5f} | {item['importance_std']:.5f} |")

@@ -235,7 +235,7 @@ class MatchVideoAnalyzer:
                 peak_raw,
                 freeze_tel,
                 peak_hom,
-                replay_banner="TACTICAL REPLAY - ΑΝΑΛΥΣΗ ΦΑΣΗΣ",
+                replay_banner="TACTICAL REPLAY - PHASE BREAKDOWN",
                 freeze_frame=True,
             )
             writer.write(freeze_img)
@@ -503,7 +503,7 @@ class MatchVideoAnalyzer:
                 bio_events = bio_out["events"]
                 goals_map = bio_out["defending_goal_x"]
 
-                # 2. Shot detection & Greek root-cause replay diagnosis
+                # 2. Shot detection and tactical root-cause replay diagnosis
                 new_shot = shot_eng.update(
                     frame_idx=frame_idx,
                     timestamp_s=timestamp_s,

@@ -450,8 +450,8 @@ with tab2:
             else:
                 for mk in mistakes:
                     pids = ", ".join(f"#{i}" for i in mk.get("responsible_player_ids", [])) or "Team"
-                    title = mk.get("title_en") or mk.get("title_gr") or mk.get("mistake_type", "ERROR")
-                    desc = mk.get("description_en") or mk.get("description_gr") or ""
+                    title = mk.get("title") or mk.get("title_gr", "") or mk.get("mistake_type", "ERROR")
+                    desc = mk.get("description") or mk.get("description_gr", "")
                     st.markdown(
                         f"""
                         <div class="pv-alert">
@@ -525,8 +525,8 @@ with tab3:
         with col_sp_info:
             st.markdown("#### Flagged Set-Piece Mistakes")
             for mk in sp.get("mistakes", []):
-                title = mk.get("title_en") or mk.get("title_gr") or mk.get("mistake_type", "ERROR")
-                desc = mk.get("description_en") or mk.get("description_gr") or ""
+                title = mk.get("title") or mk.get("title_gr", "") or mk.get("mistake_type", "ERROR")
+                desc = mk.get("description") or mk.get("description_gr", "")
                 pids = ", ".join(f"#{i}" for i in mk.get("responsible_player_ids", [])) or "Team"
                 st.markdown(
                     f"""

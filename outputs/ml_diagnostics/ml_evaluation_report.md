@@ -108,7 +108,7 @@ Match-ID overlap checks passed (`train ∩ val = ∅`, `train ∩ test = ∅`, `
 
 ## 6. Feature Interpretability (Permutation Importance on Test Log-Loss)
 
-| Feature | Mean Δ Log-Loss Increase | Std |
+| Feature | Mean Log-Loss Delta | Std |
 |---|---:|---:|
 | `num__goal_angle_deg` | +0.03208 | 0.00288 |
 | `num__gk_distance_m` | +0.02115 | 0.00278 |

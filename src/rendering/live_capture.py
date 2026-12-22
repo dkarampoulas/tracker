@@ -643,9 +643,9 @@ class LiveMatchOverlayEngine:
                 last_telemetry = telemetry
 
                 rendered_frame = hud.render_frame(frame_bgr, telemetry, homography)
-                if held_shot is not None and held_shot.mistakes and hasattr(hud, "_draw_greek_coach_card"):
+                if held_shot is not None and held_shot.mistakes and hasattr(hud, "_draw_tactical_breakdown_card"):
                     scale = float(np.clip(min(fw / 1280.0, fh / 720.0), 0.65, 1.5))
-                    hud._draw_greek_coach_card(rendered_frame, held_shot.mistakes, scale)
+                    hud._draw_tactical_breakdown_card(rendered_frame, held_shot.mistakes, scale)
 
                 if writer is not None:
                     writer.write(rendered_frame)

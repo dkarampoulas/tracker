@@ -13,11 +13,13 @@ This system ingests offline match recordings, RTSP/HLS streams, webcams, or live
 
 ## Visual Results
 
-| Real Broadcast Tracking (`YOLO + 32-kp Homography`) | Tactical Shot Replay & Mistake Map |
+All three match screenshots below are rendered from elevated wide-angle broadcast match footage using minimal under-foot arcs, collision-free English annotations, and calibrated 32-keypoint homography.
+
+| Real Broadcast Tracking (`YOLO + 32-kp Homography`) | Real-Match Shot Replay & Tactical Breakdown |
 |---|---|
 | ![Real broadcast tracking](docs/assets/real_broadcast_tracking.png) | ![Tactical shot replay](docs/assets/tactical_shot_replay.png) |
 
-| Set-Piece Marking & Box Gap Analysis | xG Calibration, ROC & PR Curves |
+| Real-Match Free-Kick Marking & Space Audit | xG Calibration, ROC & PR Curves (380 PL Matches) |
 |---|---|
 | ![Set-piece analysis](docs/assets/set_piece_analysis.png) | ![xG calibration and ROC](docs/assets/xg_calibration_and_roc.png) |
 

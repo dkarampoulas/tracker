@@ -77,7 +77,7 @@ _TABLE_SCHEMAS: dict[str, list[dict[str, str]]] = {
         {"name": "xg", "type": "FLOAT", "mode": "NULLABLE"},
         {"name": "mistake_count", "type": "INTEGER", "mode": "NULLABLE"},
         {"name": "mistake_types_csv", "type": "STRING", "mode": "NULLABLE"},
-        {"name": "mistake_summary_gr", "type": "STRING", "mode": "NULLABLE"},
+        {"name": "mistake_summary", "type": "STRING", "mode": "NULLABLE"},
     ],
     "set_piece_events": [
         {"name": "match_id", "type": "STRING", "mode": "REQUIRED"},
@@ -272,11 +272,13 @@ class MatchWarehouseExporter:
             origin = sh.get("origin_m") or [None, None]
             mistakes = sh.get("mistakes") or []
             mistake_types = [str(m.get("mistake_type", "")) for m in mistakes if m.get("mistake_type")]
-            mistake_summaries = [
-                str(m.get("description_gr") or m.get("title_gr") or "")
-                for m in mistakes
-                if m.get("description_gr") or m.get("title_gr")
-            ]
+            mistake_summaries: list[str] = []
+            for m in mistakes:
+                m_title = m.get("title") or m.get("title_gr", "")
+                m_desc = m.get("description") or m.get("description_gr", "")
+                m_text = str(m_desc or m_title or "")
+                if m_text:
+                    mistake_summaries.append(m_text)
             shot_rows.append(
                 {
                     "match_id": resolved_match_id,
@@ -298,7 +300,7 @@ class MatchWarehouseExporter:
                     "xg": _opt_float(sh.get("xg")),
                     "mistake_count": len(mistakes),
                     "mistake_types_csv": ",".join(mistake_types),
-                    "mistake_summary_gr": " | ".join(mistake_summaries),
+                    "mistake_summary": " | ".join(mistake_summaries),
                 }
             )
 

@@ -239,8 +239,8 @@ def test_player_ratings_and_most_mistakes_leaderboard() -> None:
                 team_id=1,
                 metric_value=4.2,
                 metric_unit="m",
-                title_gr="Αμαρκάριστος",
-                description_gr="Τεστ",
+                title="Unmarked Attacker",
+                description="Unit test",
             )
         )
     agg.record_mistake(
@@ -250,8 +250,8 @@ def test_player_ratings_and_most_mistakes_leaderboard() -> None:
             team_id=1,
             metric_value=11.0,
             metric_unit="m",
-            title_gr="Κενό",
-            description_gr="Τεστ",
+            title="Defensive Line Gap",
+            description="Unit test",
         )
     )
     board = agg.get_most_mistakes_leaderboard()
@@ -347,6 +347,25 @@ def test_zero_emojis_across_repository() -> None:
             offenders.append(f"{path.as_posix()}: {sorted(set(hits))}")
 
     assert not offenders, f"Emojis found in repository files: {offenders}"
+
+
+def test_zero_greek_characters_across_repository() -> None:
+    greek_re = re.compile(r"[\u0370-\u03FF\u1F00-\u1FFF]")
+    allowed_exts = {".py", ".md", ".sql", ".toml", ".yml", ".yaml", ".txt"}
+    skip_dirs = {".venv", ".git", "__pycache__", ".pytest_cache", "data", "previews", "warehouse"}
+
+    offenders: list[str] = []
+    for path in Path(".").rglob("*"):
+        if any(part in skip_dirs for part in path.parts):
+            continue
+        if not path.is_file() or path.suffix.lower() not in allowed_exts:
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        hits = greek_re.findall(text)
+        if hits:
+            offenders.append(f"{path.as_posix()}: {sorted(set(hits))}")
+
+    assert not offenders, f"Greek characters found in repository files: {offenders}"
 
 
 def test_live_overlay_headless_execution(tmp_path: Path) -> None:

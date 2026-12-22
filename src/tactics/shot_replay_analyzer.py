@@ -222,10 +222,10 @@ class ShotAndReplayAnalyzer:
                     team_id=def_team,
                     metric_value=closest_defender_m,
                     metric_unit="m",
-                    title_gr="Αμαρκάριστος Επιθετικός",
-                    description_gr=(
-                        f"Ο επιθετικός #{shooter_id} αφέθηκε ελεύθερος για "
-                        f"{closest_defender_m:.1f}m χωρίς αμυντική πίεση."
+                    title="Unmarked Attacker",
+                    description=(
+                        f"Shooter #{shooter_id} had {closest_defender_m:.1f} m "
+                        f"of space without defensive pressure."
                     ),
                     highlight_points_m=pts,
                 )
@@ -253,10 +253,10 @@ class ShotAndReplayAnalyzer:
                     team_id=def_team,
                     metric_value=max_gap,
                     metric_unit="m",
-                    title_gr="Κενό στην Αμυντική Γραμμή",
-                    description_gr=(
-                        f"Δημιουργήθηκε κενό {max_gap:.1f}m μεταξύ αμυντικών "
-                        f"(#{gap_ids[0]}-#{gap_ids[1]}) στη γραμμή άμυνας."
+                    title="Defensive Line Gap",
+                    description=(
+                        f"A {max_gap:.1f} m gap opened between defenders "
+                        f"(#{gap_ids[0]}-#{gap_ids[1]}) across the back line."
                     ),
                     highlight_points_m=gap_pts,
                 )
@@ -287,10 +287,10 @@ class ShotAndReplayAnalyzer:
                     team_id=def_team,
                     metric_value=max_delta,
                     metric_unit="m",
-                    title_gr="Σπάσιμο Ευθείας Άμυνας",
-                    description_gr=(
-                        f"Ο αμυντικός #{broken_id} βγήκε εκτός ευθείας άμυνας "
-                        f"κατά {max_delta:.1f}m."
+                    title="Broken Defensive Line",
+                    description=(
+                        f"Defender #{broken_id} dropped {max_delta:.1f} m "
+                        f"out of alignment with the defensive line."
                     ),
                     highlight_points_m=[broken_pt],
                 )
@@ -305,11 +305,11 @@ class ShotAndReplayAnalyzer:
                     responsible_player_ids=resp,
                     team_id=def_team,
                     metric_value=goal_angle_deg,
-                    metric_unit="°",
-                    title_gr="Ακάλυπτος Κώνος Εστίας",
-                    description_gr=(
-                        f"Κανένας αμυντικός στον κώνο εκτέλεσης ({goal_angle_deg:.1f}°) "
-                        f"προς την εστία."
+                    metric_unit="deg",
+                    title="Unblocked Shooting Cone",
+                    description=(
+                        f"No defender blocked the {goal_angle_deg:.1f} deg "
+                        f"shooting lane to goal."
                     ),
                     highlight_points_m=[
                         origin_m,

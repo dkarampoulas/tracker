@@ -76,9 +76,17 @@ class TacticalMistake:
     team_id: int
     metric_value: float
     metric_unit: str
-    title_gr: str
-    description_gr: str
+    title: str = ""
+    description: str = ""
     highlight_points_m: list[tuple[float, float]] = field(default_factory=list)
+
+    @property
+    def title_gr(self) -> str:
+        return self.title
+
+    @property
+    def description_gr(self) -> str:
+        return self.description
 
     def to_dict(self) -> dict[str, Any]:
         return _round_nested(asdict(self))

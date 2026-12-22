@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS `<PROJECT_ID>.pl_tactical_warehouse.shot_events` (
   xg FLOAT64,
   mistake_count INT64,
   mistake_types_csv STRING,
-  mistake_summary_gr STRING
+  mistake_summary STRING
 )
 PARTITION BY DATE(ingested_at)
 CLUSTER BY match_id, team_id;

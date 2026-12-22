@@ -1,4 +1,4 @@
-"""I/O utilities: Unicode-safe OpenCV image I/O, chunked downloader, H.264 video writer, and Greek TrueType text renderer."""
+"""I/O utilities: Unicode-safe OpenCV image I/O, chunked downloader, H.264 video writer, and TrueType Unicode text renderer."""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ def download_file(url: str, dest: Path | str, min_bytes: int = 1000, timeout: in
 
 
 def imread_unicode(path: Path | str) -> np.ndarray:
-    """Read an image safely from a path containing Greek/non-ASCII characters on Windows."""
+    """Read an image safely from a path containing non-ASCII Unicode characters on Windows."""
     raw = np.fromfile(str(path), dtype=np.uint8)
     img = cv2.imdecode(raw, cv2.IMREAD_COLOR)
     if img is None:
@@ -75,7 +75,7 @@ def imread_unicode(path: Path | str) -> np.ndarray:
 
 
 def imwrite_unicode(path: Path | str, img: np.ndarray, params: list[int] | None = None) -> None:
-    """Write an image safely to a path containing Greek/non-ASCII characters on Windows."""
+    """Write an image safely to a path containing non-ASCII Unicode characters on Windows."""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     ext = p.suffix if p.suffix else ".png"
@@ -151,7 +151,7 @@ def draw_unicode_text(
     radius: int = 6,
     anchor_center: bool = False,
 ) -> np.ndarray:
-    """Render Greek/Unicode text with symbols (°, m²) onto a BGR frame using PIL TrueType."""
+    """Render Unicode text onto a BGR frame using PIL TrueType."""
     lines = text.split("\n")
     font = _load_pil_font(font_size, bold)
     color_rgba = (int(color_bgr[2]), int(color_bgr[1]), int(color_bgr[0]), 255)

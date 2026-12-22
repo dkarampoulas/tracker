@@ -34,6 +34,10 @@ class TrackedPlayerFrame:
     area_covered_m2: float = 0.0
     live_rating: float = 6.5
     has_ball: bool = False
+    raw_track_id: int | None = None
+    jersey_number: int | None = None
+    player_name: str | None = None
+    identity_confidence: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return _round_nested(asdict(self))
@@ -165,6 +169,9 @@ class PlayerMatchStats:
     mistakes_total: int = 0
     mistakes_breakdown: dict[str, int] = field(default_factory=dict)
     live_rating: float = 6.5
+    jersey_number: int | None = None
+    player_name: str | None = None
+    reid_merges: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return _round_nested(asdict(self))

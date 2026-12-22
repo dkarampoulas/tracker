@@ -164,6 +164,12 @@ Measured on `NVIDIA GeForce GTX 1650` (`4096 MB` VRAM, Turing `sm_75`, `torch 2.
 
 Exact detection parity (`20.33` at `640p`, `22.81` at `960p`) holds across CPU, CUDA PyTorch, and ONNX Runtime `CUDAExecutionProvider`.
 
+## Player Re-Identification, Jersey OCR & Roster Matching
+
+- **Multi-Stripe Re-ID (`src/cv/reid_ocr.py`)**: Uses `MobileNetV3-Small` on CUDA to extract 3 horizontal spatial stripes (head/hair `0-25%`, torso `25-65%`, shorts/socks/boots `65-100%`) concatenated with a 24-dim HSV head/boot histogram (`1752`-dim L2-normalized embedding; pure-OpenCV CIE-Lab/HSV fallback offline). New raw ByteTrack IDs are matched against dormant same-team identities using cosine similarity (`>= 0.62`) and spatial plausibility (`11.5 m/s * dt + 6.0 m`).
+- **CUDA Jersey Number OCR (`JerseyDigitNet`)**: Preprocesses upper-back torso crops into `48x48x3` tensors (`[CLAHE luminance, border-normalized CIE-Lab jersey contrast, Sobel gradient magnitude]`) and predicts length (`{0, 1, 2}`) plus first/second digits (`1..99`). Trained on the GTX 1650 using 18,000 procedural multi-font synthetic crops with 25% hard negatives (`data/models/jersey_ocr_cnn.pt`), reaching `1.000` synthetic validation exact accuracy and `0.000` false-positive rate on blanks/sponsors. Temporal Bayesian voting (`min_votes=3`, `min_cum_conf=2.2`, `min_share=0.60`) enforces per-team uniqueness and emits retroactive `merge_identities()` events in `PlayerRatingsAndStatsAggregator`.
+- **Premier League Squad Roster Mapping (`src/data_ml/roster_resolver.py`)**: Because the official FPL API omits `squad_number`, rosters and jersey numbers for all 20 Premier League clubs (`615` players) are fetched from the public ESPN `eng.1` API and cross-joined against `fpl_players_2025_26.csv` (`536/615` FPL-matched). Pass `--home-club ARS --away-club MCI` to resolve labels like `Saka #7` and `Haaland #9` directly onto the minimal HUD and Streamlit stats tables.
+
 ## Usage & CLI Reference (Windows PowerShell)
 
 Setup environment:

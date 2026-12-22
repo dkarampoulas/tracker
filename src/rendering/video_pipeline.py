@@ -94,12 +94,88 @@ def _load_xg_predictor() -> Any:
         return None
 
 
+def _init_identity_stack(
+    fps: float,
+    device: str,
+    home_club: str | None,
+    away_club: str | None,
+    enable_reid: bool,
+    enable_ocr: bool,
+    init_reid_manager: bool = True,
+) -> tuple[Any | None, Any | None]:
+    """Lazily instantiate SquadRosterResolver and optionally PlayerReIDAndOCRManager."""
+    resolver: Any | None = None
+    if home_club or away_club:
+        try:
+            from src.data_ml.roster_resolver import SquadRosterResolver
+
+            resolver = SquadRosterResolver(home_club=home_club, away_club=away_club)
+        except Exception as exc:
+            logger.warning("SquadRosterResolver unavailable (%s); continuing without roster resolution.", exc)
+
+    reid_mgr: Any | None = None
+    if init_reid_manager:
+        try:
+            from src.cv.reid_ocr import PlayerReIDAndOCRManager
+
+            reid_mgr = PlayerReIDAndOCRManager(
+                fps=fps,
+                device=device,
+                roster_resolver=resolver,
+                enable_reid=enable_reid,
+                enable_ocr=enable_ocr,
+            )
+        except Exception as exc:
+            logger.warning("PlayerReIDAndOCRManager unavailable (%s); continuing with raw track IDs.", exc)
+    return resolver, reid_mgr
+
+
+def _resolve_roster_name(
+    resolver: Any | None,
+    team_id: int,
+    jersey_number: int | None,
+) -> str | None:
+    """Resolve player name from a roster resolver across common lookup signatures."""
+    if resolver is None or jersey_number is None or jersey_number <= 0:
+        return None
+    if team_id not in (0, 1):
+        return None
+    for method_name in ("resolve_player", "resolve", "lookup"):
+        fn = getattr(resolver, method_name, None)
+        if not callable(fn):
+            continue
+        try:
+            res = fn(team_id, int(jersey_number))
+        except TypeError:
+            try:
+                res = fn(team_id=team_id, jersey_number=int(jersey_number))
+            except Exception:
+                continue
+        except Exception:
+            continue
+        if isinstance(res, str) and res.strip():
+            return res.strip()
+        if isinstance(res, dict):
+            name = res.get("player_name") or res.get("name") or res.get("full_name")
+            if name and str(name).strip():
+                return str(name).strip()
+        if res is not None:
+            for attr in ("player_name", "name", "full_name"):
+                val = getattr(res, attr, None)
+                if val and str(val).strip():
+                    return str(val).strip()
+    return None
+
+
 def _export_players_csv(players: list[PlayerMatchStats], csv_path: Path) -> None:
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [
         "track_id",
         "team_id",
+        "jersey_number",
+        "player_name",
         "display_name",
+        "reid_merges",
         "total_distance_m",
         "high_intensity_m",
         "sprint_count",
@@ -292,7 +368,13 @@ class MatchVideoAnalyzer:
             if pl.role == "REF":
                 continue
             kin = bio_eng.get_player_kinematics(pl.track_id)
-            stats_eng.sync_kinematics(pl.track_id, pl.team_id, kin, display_name=f"#{pl.track_id}")
+            stats_eng.sync_kinematics(
+                pl.track_id,
+                pl.team_id,
+                kin,
+                jersey_number=pl.jersey_number,
+                player_name=pl.player_name,
+            )
 
         rating_map = stats_eng.get_rating_map()
         for pl in players:
@@ -315,6 +397,10 @@ class MatchVideoAnalyzer:
         backend: str = "pytorch",
         precision: str = "auto",
         batch_size: int = 0,
+        home_club: str | None = None,
+        away_club: str | None = None,
+        enable_reid: bool = True,
+        enable_ocr: bool = True,
     ) -> dict[str, Any]:
         """Run end-to-end video analysis, render broadcast H.264 MP4, and export JSON/CSV reports."""
         cap_path = _to_relative_path(video_path)
@@ -394,10 +480,29 @@ class MatchVideoAnalyzer:
                 hw_info.get("precision", getattr(det_obj, "precision", precision)),
                 effective_batch_size,
             )
+            roster_resolver, reid_mgr = _init_identity_stack(
+                fps=fps,
+                device=resolved_dev,
+                home_club=home_club,
+                away_club=away_club,
+                enable_reid=enable_reid,
+                enable_ocr=enable_ocr,
+                init_reid_manager=True,
+            )
         else:
             effective_batch_size = 1
+            roster_resolver, reid_mgr = _init_identity_stack(
+                fps=fps,
+                device="cpu",
+                home_club=home_club,
+                away_club=away_club,
+                enable_reid=enable_reid,
+                enable_ocr=enable_ocr,
+                init_reid_manager=False,
+            )
 
         hud = BroadcastHUDRenderer(team_names=team_names)
+        showcase_raw_tracks: set[int] = set()
 
         frame_buffer: deque[tuple[np.ndarray, FrameTelemetry, Any]] = deque(maxlen=90)
         pending_replays: dict[int, ShotEvent] = {}
@@ -475,15 +580,28 @@ class MatchVideoAnalyzer:
                             bbox = tuple(float(v) for v in gp["bbox_xyxy"])
                             # Real HSV grass-subtraction silhouette contours from rendered frames
                             contour = _extract_player_contour_hsv(frame_bgr, bbox)  # type: ignore[arg-type]
+                            tid = int(gp["track_id"])
+                            p_team = int(gp["team_id"])
+                            p_role = str(gp["role"])
+                            if p_role != "REF":
+                                showcase_raw_tracks.add(tid)
+                            j_raw = gp.get("jersey_number")
+                            j_num = int(j_raw) if (j_raw is not None and int(j_raw) > 0) else None
+                            p_name = _resolve_roster_name(roster_resolver, p_team, j_num)
+                            id_conf = 1.0 if p_name else (0.9 if j_num else 0.0)
                             players.append(
                                 TrackedPlayerFrame(
-                                    track_id=int(gp["track_id"]),
-                                    team_id=int(gp["team_id"]),
-                                    role=str(gp["role"]),
+                                    track_id=tid,
+                                    team_id=p_team,
+                                    role=p_role,
                                     bbox_xyxy=bbox,  # type: ignore[arg-type]
                                     foot_px=(float(gp["foot_px"][0]), float(gp["foot_px"][1])),
                                     pitch_xy_m=(float(gp["pitch_xy_m"][0]), float(gp["pitch_xy_m"][1])),
                                     contour_px=contour,
+                                    raw_track_id=tid,
+                                    jersey_number=j_num,
+                                    player_name=p_name,
+                                    identity_confidence=id_conf,
                                 )
                             )
                         gb = gt.get("ball", {})
@@ -529,11 +647,37 @@ class MatchVideoAnalyzer:
                             raw_players,
                             pitch_coords_m=pitch_coords_map if pitch_coords_map else None,
                         )
+                        if reid_mgr is not None:
+                            try:
+                                classified, merges = reid_mgr.update(
+                                    frame_idx,
+                                    frame_bgr,
+                                    classified,
+                                    pitch_coords_m=pitch_coords_map if pitch_coords_map else None,
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "Re-ID/OCR update failed at frame %d (%s); using raw classifications.",
+                                    frame_idx,
+                                    exc,
+                                )
+                                merges = []
+                            for src_id, dst_id in merges:
+                                stats_eng.merge_identities(int(src_id), int(dst_id))
 
                         players = []
                         for cp in classified:
                             tid = int(cp["track_id"])
-                            pm_xy = pitch_coords_map.get(tid, (PITCH_LENGTH_M / 2.0, PITCH_WIDTH_M / 2.0))
+                            raw_tid = int(cp["raw_track_id"]) if cp.get("raw_track_id") is not None else tid
+                            pm_xy = pitch_coords_map.get(
+                                raw_tid,
+                                pitch_coords_map.get(tid, (PITCH_LENGTH_M / 2.0, PITCH_WIDTH_M / 2.0)),
+                            )
+                            j_raw = cp.get("jersey_number")
+                            j_num = int(j_raw) if (j_raw is not None and int(j_raw) > 0) else None
+                            p_name_raw = cp.get("player_name")
+                            p_name = str(p_name_raw).strip() if p_name_raw else None
+                            id_conf = float(cp.get("identity_confidence", 0.0) or 0.0)
                             players.append(
                                 TrackedPlayerFrame(
                                     track_id=tid,
@@ -543,6 +687,10 @@ class MatchVideoAnalyzer:
                                     foot_px=(float(cp["foot_px"][0]), float(cp["foot_px"][1])),
                                     pitch_xy_m=pm_xy,
                                     contour_px=list(cp.get("contour_px", [])),
+                                    raw_track_id=raw_tid,
+                                    jersey_number=j_num,
+                                    player_name=p_name,
+                                    identity_confidence=id_conf,
                                 )
                             )
 
@@ -774,6 +922,28 @@ class MatchVideoAnalyzer:
                 "processing_fps": round(frames_processed / max(elapsed_s, 1e-6), 2),
             }
 
+        identity_summary: dict[str, Any]
+        if reid_mgr is not None:
+            try:
+                identity_summary = dict(reid_mgr.get_summary())
+            except Exception as exc:
+                logger.warning("Failed to collect Re-ID/OCR summary (%s); using aggregated counts.", exc)
+                identity_summary = {
+                    "raw_tracks_seen": len(players_stats),
+                    "canonical_identities": len(players_stats),
+                    "reid_merges": sum(p.reid_merges for p in players_stats),
+                    "confirmed_jerseys": len({(p.team_id, p.jersey_number) for p in players_stats if p.jersey_number}),
+                    "resolved_players": sum(1 for p in players_stats if p.player_name),
+                }
+        else:
+            identity_summary = {
+                "raw_tracks_seen": len(showcase_raw_tracks) if run_mode == "calibrated_showcase" else len(players_stats),
+                "canonical_identities": len(players_stats),
+                "reid_merges": sum(p.reid_merges for p in players_stats),
+                "confirmed_jerseys": len({(p.team_id, p.jersey_number) for p in players_stats if p.jersey_number}),
+                "resolved_players": sum(1 for p in players_stats if p.player_name),
+            }
+
         summary: dict[str, Any] = {
             "metadata": {
                 "video_path": cap_path,
@@ -790,6 +960,7 @@ class MatchVideoAnalyzer:
                 "team_names": {str(k): v for k, v in team_names.items()},
                 "xg_model_loaded": engines["xg_model"] is not None,
                 "hardware": hw_meta,
+                "identity": identity_summary,
             },
             "kpis": {
                 "possession_pct": [round(last_telemetry.possession_pct[0], 1), round(last_telemetry.possession_pct[1], 1)]

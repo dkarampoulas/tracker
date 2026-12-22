@@ -66,6 +66,13 @@ def _add_hardware_args(subparser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_identity_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--home-club", default=None, help="Home club code for roster resolution (e.g. ARS)")
+    subparser.add_argument("--away-club", default=None, help="Away club code for roster resolution (e.g. MCI)")
+    subparser.add_argument("--disable-reid", action="store_true", help="Disable appearance-based player Re-ID")
+    subparser.add_argument("--disable-ocr", action="store_true", help="Disable jersey-number OCR")
+
+
 def cmd_fetch_and_train(args: argparse.Namespace) -> None:
     logger.info("Fetching Premier League datasets (max_sb_matches=%d)", args.max_sb_matches)
     paths = fetch_all_premier_league_data(
@@ -132,6 +139,10 @@ def cmd_analyze(args: argparse.Namespace) -> None:
         backend=args.backend,
         precision=args.precision,
         batch_size=args.batch_size,
+        home_club=args.home_club,
+        away_club=args.away_club,
+        enable_reid=not args.disable_reid,
+        enable_ocr=not args.disable_ocr,
     )
     kpis = summary["kpis"]
     meta = summary["metadata"]
@@ -166,6 +177,10 @@ def cmd_live(args: argparse.Namespace) -> None:
         device=args.device,
         backend=args.backend,
         precision=args.precision,
+        home_club=args.home_club,
+        away_club=args.away_club,
+        enable_reid=not args.disable_reid,
+        enable_ocr=not args.disable_ocr,
     )
     logger.info(
         "Starting live capture (source=%s, region=%s, detect_every=%d, imgsz=%d, headless=%s, device=%s, backend=%s, precision=%s)",
@@ -345,6 +360,10 @@ def cmd_run_all(args: argparse.Namespace) -> None:
         backend=args.backend,
         precision=args.precision,
         batch_size=args.batch_size,
+        home_club="ARS",
+        away_club="MCI",
+        enable_reid=not args.disable_reid,
+        enable_ocr=not args.disable_ocr,
     )
     logger.info(
         "4-phase summary | shots=%d | replays=%d | set_pieces=%d | mistakes=%d | poss=%s | xG=%s",
@@ -371,6 +390,10 @@ def cmd_run_all(args: argparse.Namespace) -> None:
         backend=args.backend,
         precision=args.precision,
         batch_size=args.batch_size,
+        home_club=args.home_club,
+        away_club=args.away_club,
+        enable_reid=not args.disable_reid,
+        enable_ocr=not args.disable_ocr,
     )
     logger.info(
         "Real match summary | frames=%d -> %d | players=%d | poss=%s | avg_line_h=%.1fm | avg_width=%.1fm | peak_ball=%.1f km/h",
@@ -414,6 +437,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--calib-json", default=None)
     p_an.add_argument("--no-fine-tuned-player", action="store_true")
     _add_hardware_args(p_an)
+    _add_identity_args(p_an)
     p_an.set_defaults(func=cmd_analyze)
 
     p_live = sub.add_parser(
@@ -429,6 +453,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_live.add_argument("--out-video", default=None)
     p_live.add_argument("--use-fine-tuned-player", action="store_true")
     _add_hardware_args(p_live)
+    _add_identity_args(p_live)
     p_live.set_defaults(func=cmd_live)
 
     p_bench = sub.add_parser(
@@ -464,6 +489,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_all.add_argument("--force-refresh", action="store_true")
     p_all.add_argument("--no-fine-tuned-player", action="store_true")
     _add_hardware_args(p_all)
+    _add_identity_args(p_all)
     p_all.set_defaults(func=cmd_run_all)
 
     return parser

@@ -409,6 +409,7 @@ def _draw_player_sprite(
     role: str,
     speed_mps: float,
     stride_phase: float,
+    jersey_number: int | None = None,
 ) -> tuple[float, float, float, float]:
     """Draw a human-proportioned shaded football player sprite; return tight bbox_xyxy."""
     fx, fy = foot_px
@@ -508,6 +509,46 @@ def _draw_player_sprite(
         np.int32,
     )
     cv2.fillPoly(canvas, [hl_poly], hl_col, cv2.LINE_AA)
+
+    # 5b. Contrasting jersey back number centered on upper back torso
+    if role != "REF" and jersey_number is not None and jersey_number > 0:
+        num_txt = str(int(jersey_number))
+        jb, jg, jr = kit["jersey"]
+        lum = 0.114 * jb + 0.587 * jg + 0.299 * jr
+        if lum > 160.0:
+            fg_col = (20, 22, 34)
+            outline_col = None
+        else:
+            fg_col = (252, 252, 252)
+            outline_col = (18, 18, 24)
+        f_scale = (0.28 if len(num_txt) >= 2 else 0.33) * sc
+        f_scale = max(0.24, f_scale)
+        f_thick = 1
+        (tw, th), _base = cv2.getTextSize(num_txt, cv2.FONT_HERSHEY_SIMPLEX, f_scale, f_thick)
+        num_x = int(round(fx - tw * 0.5))
+        torso_cy = y_sh * 0.55 + (y_hip - 2.5 * sc) * 0.45
+        num_y = int(round(torso_cy + th * 0.5))
+        if outline_col is not None:
+            cv2.putText(
+                canvas,
+                num_txt,
+                (num_x, num_y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                f_scale,
+                outline_col,
+                f_thick + 1,
+                cv2.LINE_AA,
+            )
+        cv2.putText(
+            canvas,
+            num_txt,
+            (num_x, num_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            f_scale,
+            fg_col,
+            f_thick,
+            cv2.LINE_AA,
+        )
 
     # 6. Head & hair cap
     hc = (int(round(fx)), int(round(y_head)))
@@ -850,6 +891,7 @@ def generate_showcase_video(
                     fp["role"],
                     fp["_speed_mps"],
                     fp["_stride"],
+                    jersey_number=fp["jersey_number"],
                 )
                 gt_players.append(
                     {

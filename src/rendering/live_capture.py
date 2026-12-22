@@ -23,7 +23,7 @@ from src.cv.detector_tracker import FootballDetectorTracker
 from src.cv.homography import PitchHomographyEstimator
 from src.cv.team_classifier import JerseyTeamClassifier
 from src.rendering.broadcast_hud import BroadcastHUDRenderer
-from src.rendering.video_pipeline import _load_xg_predictor, _to_relative_path
+from src.rendering.video_pipeline import _init_identity_stack, _load_xg_predictor, _to_relative_path
 from src.schemas import BallFrameState, FrameTelemetry, SetPieceReport, ShotEvent, TrackedPlayerFrame
 from src.tactics.live_metrics import LiveBiomechanicsAndTacticsEngine
 from src.tactics.player_ratings import PlayerRatingsAndStatsAggregator
@@ -252,6 +252,10 @@ class LiveMatchOverlayEngine:
         device: str = "auto",
         backend: str = "pytorch",
         precision: str = "auto",
+        home_club: str | None = None,
+        away_club: str | None = None,
+        enable_reid: bool = True,
+        enable_ocr: bool = True,
     ) -> None:
         self.team_names: dict[int, str] = dict(TEAM_NAMES_DEFAULT if team_names is None else team_names)
         self.detect_every = max(1, int(detect_every))
@@ -261,25 +265,42 @@ class LiveMatchOverlayEngine:
         self.device = str(device)
         self.backend = str(backend)
         self.precision = str(precision)
+        self.home_club = home_club
+        self.away_club = away_club
+        self.enable_reid = bool(enable_reid)
+        self.enable_ocr = bool(enable_ocr)
 
     def _build_pipeline_components(self, fps: float) -> dict[str, Any]:
         xg_obj = _load_xg_predictor()
         xg_fn = xg_obj.predict_from_features if xg_obj is not None else None
+        detector = FootballDetectorTracker(
+            imgsz=self.imgsz,
+            use_fine_tuned_player=self.use_fine_tuned_player,
+            device=self.device,
+            backend=self.backend,
+            precision=self.precision,
+            extract_contours=False,
+        )
+        resolved_dev = str(getattr(detector, "device", self.device))
+        roster_resolver, reid_mgr = _init_identity_stack(
+            fps=fps,
+            device=resolved_dev,
+            home_club=self.home_club,
+            away_club=self.away_club,
+            enable_reid=self.enable_reid,
+            enable_ocr=self.enable_ocr,
+            init_reid_manager=True,
+        )
         return {
-            "detector": FootballDetectorTracker(
-                imgsz=self.imgsz,
-                use_fine_tuned_player=self.use_fine_tuned_player,
-                device=self.device,
-                backend=self.backend,
-                precision=self.precision,
-                extract_contours=False,
-            ),
+            "detector": detector,
             "classifier": JerseyTeamClassifier(),
             "homography": PitchHomographyEstimator(
                 device=self.device,
                 backend=self.backend,
                 precision=self.precision,
             ),
+            "roster_resolver": roster_resolver,
+            "reid_mgr": reid_mgr,
             "bio": LiveBiomechanicsAndTacticsEngine(fps=fps),
             "shot": ShotAndReplayAnalyzer(fps=fps, xg_predictor=xg_fn),
             "set_piece": SetPieceAnalyzer(fps=fps),
@@ -344,7 +365,13 @@ class LiveMatchOverlayEngine:
             if pl.role == "REF":
                 continue
             kin = bio_eng.get_player_kinematics(pl.track_id)
-            stats_eng.sync_kinematics(pl.track_id, pl.team_id, kin, display_name=f"#{pl.track_id}")
+            stats_eng.sync_kinematics(
+                pl.track_id,
+                pl.team_id,
+                kin,
+                jersey_number=pl.jersey_number,
+                player_name=pl.player_name,
+            )
 
         rating_map = stats_eng.get_rating_map()
         for pl in players:
@@ -363,6 +390,7 @@ class LiveMatchOverlayEngine:
         latest_set_piece: SetPieceReport | None,
         stats_eng: PlayerRatingsAndStatsAggregator,
         hardware_info: dict[str, Any] | None = None,
+        identity_summary: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         eff_fps = frames_processed / elapsed_wall_s if elapsed_wall_s > 1e-6 else 0.0
         leaderboard = stats_eng.get_most_mistakes_leaderboard()
@@ -409,6 +437,15 @@ class LiveMatchOverlayEngine:
             ball_speed_mps = 0.0
 
         hw = hardware_info or {}
+        if identity_summary is None:
+            all_stats = stats_eng.get_all_stats()
+            identity_summary = {
+                "raw_tracks_seen": len(all_stats),
+                "canonical_identities": len(all_stats),
+                "reid_merges": sum(p.reid_merges for p in all_stats),
+                "confirmed_jerseys": len({(p.team_id, p.jersey_number) for p in all_stats if p.jersey_number}),
+                "resolved_players": sum(1 for p in all_stats if p.player_name),
+            }
         return {
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "source": source_label,
@@ -429,6 +466,7 @@ class LiveMatchOverlayEngine:
             "latest_shot": latest_shot.to_dict() if latest_shot is not None else None,
             "latest_set_piece": latest_set_piece.to_dict() if latest_set_piece is not None else None,
             "most_mistakes": most_mistakes,
+            "identity": dict(identity_summary),
         }
 
     def run(
@@ -448,11 +486,21 @@ class LiveMatchOverlayEngine:
         detector: FootballDetectorTracker = components["detector"]
         classifier: JerseyTeamClassifier = components["classifier"]
         homography: PitchHomographyEstimator = components["homography"]
+        reid_mgr: Any | None = components.get("reid_mgr")
         bio_eng: LiveBiomechanicsAndTacticsEngine = components["bio"]
         shot_eng: ShotAndReplayAnalyzer = components["shot"]
         sp_eng: SetPieceAnalyzer = components["set_piece"]
         stats_eng: PlayerRatingsAndStatsAggregator = components["stats"]
         hud: BroadcastHUDRenderer = components["hud"]
+
+        def _get_identity_summary() -> dict[str, Any] | None:
+            if reid_mgr is None:
+                return None
+            try:
+                return dict(reid_mgr.get_summary())
+            except Exception as exc:
+                logger.warning("Failed to get live Re-ID/OCR summary (%s).", exc)
+                return None
 
         hw_info: dict[str, Any] = {}
         if hasattr(detector, "hardware_info"):
@@ -471,6 +519,7 @@ class LiveMatchOverlayEngine:
 
         cached_raw_players: list[dict[str, Any]] = []
         cached_ball: dict[str, Any] = {"bbox_xyxy": None, "center_px": None, "is_interpolated": False}
+        canonical_by_raw: dict[int, dict[str, Any]] = {}
         prev_foot_px: dict[int, tuple[float, float, int]] = {}
         velocities_px: dict[int, tuple[float, float]] = {}
 
@@ -551,11 +600,66 @@ class LiveMatchOverlayEngine:
                     raw_players,
                     pitch_coords_m=pitch_coords_map if pitch_coords_map else None,
                 )
+                if run_detect and reid_mgr is not None:
+                    try:
+                        classified, merges = reid_mgr.update(
+                            frame_idx,
+                            frame_bgr,
+                            [dict(cp) for cp in classified],
+                            pitch_coords_m=pitch_coords_map if pitch_coords_map else None,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Live Re-ID/OCR update failed at frame %d (%s); using raw classifications.",
+                            frame_idx,
+                            exc,
+                        )
+                        merges = []
+                    for src_id, dst_id in merges:
+                        src_i, dst_i = int(src_id), int(dst_id)
+                        stats_eng.merge_identities(src_i, dst_i)
+                        for meta_entry in canonical_by_raw.values():
+                            if meta_entry["track_id"] == src_i:
+                                meta_entry["track_id"] = dst_i
+                    for cp in classified:
+                        c_tid = int(cp["track_id"])
+                        r_tid = int(cp["raw_track_id"]) if cp.get("raw_track_id") is not None else c_tid
+                        canonical_by_raw[r_tid] = {
+                            "track_id": c_tid,
+                            "jersey_number": cp.get("jersey_number"),
+                            "player_name": cp.get("player_name"),
+                            "identity_confidence": float(cp.get("identity_confidence", 0.0) or 0.0),
+                        }
+                elif not run_detect and canonical_by_raw:
+                    preserved: list[dict[str, Any]] = []
+                    for cp in classified:
+                        raw_tid = int(cp.get("raw_track_id", cp["track_id"]))
+                        cp_out = dict(cp)
+                        cp_out["raw_track_id"] = raw_tid
+                        cached_id = canonical_by_raw.get(raw_tid)
+                        if cached_id is not None:
+                            cp_out["track_id"] = int(cached_id["track_id"])
+                            if cached_id.get("jersey_number") is not None:
+                                cp_out["jersey_number"] = cached_id["jersey_number"]
+                            if cached_id.get("player_name") is not None:
+                                cp_out["player_name"] = cached_id["player_name"]
+                            cp_out["identity_confidence"] = float(cached_id.get("identity_confidence", 0.0) or 0.0)
+                        preserved.append(cp_out)
+                    classified = preserved
 
                 players: list[TrackedPlayerFrame] = []
                 for cp in classified:
                     tid = int(cp["track_id"])
-                    pm_xy = pitch_coords_map.get(tid, (PITCH_LENGTH_M / 2.0, PITCH_WIDTH_M / 2.0))
+                    raw_tid = int(cp["raw_track_id"]) if cp.get("raw_track_id") is not None else tid
+                    pm_xy = pitch_coords_map.get(
+                        raw_tid,
+                        pitch_coords_map.get(tid, (PITCH_LENGTH_M / 2.0, PITCH_WIDTH_M / 2.0)),
+                    )
+                    j_raw = cp.get("jersey_number")
+                    j_num = int(j_raw) if (j_raw is not None and int(j_raw) > 0) else None
+                    p_name_raw = cp.get("player_name")
+                    p_name = str(p_name_raw).strip() if p_name_raw else None
+                    id_conf = float(cp.get("identity_confidence", 0.0) or 0.0)
                     players.append(
                         TrackedPlayerFrame(
                             track_id=tid,
@@ -565,6 +669,10 @@ class LiveMatchOverlayEngine:
                             foot_px=(float(cp["foot_px"][0]), float(cp["foot_px"][1])),
                             pitch_xy_m=pm_xy,
                             contour_px=list(cp.get("contour_px", [])),
+                            raw_track_id=raw_tid,
+                            jersey_number=j_num,
+                            player_name=p_name,
+                            identity_confidence=id_conf,
                         )
                     )
 
@@ -693,6 +801,7 @@ class LiveMatchOverlayEngine:
                         latest_set_piece=latest_set_piece,
                         stats_eng=stats_eng,
                         hardware_info=hw_info,
+                        identity_summary=_get_identity_summary(),
                     )
                     _atomic_write_json(self.telemetry_json_path, payload)
                     final_payload = payload
@@ -720,6 +829,7 @@ class LiveMatchOverlayEngine:
                 latest_set_piece=latest_set_piece,
                 stats_eng=stats_eng,
                 hardware_info=hw_info,
+                identity_summary=_get_identity_summary(),
             )
             _atomic_write_json(self.telemetry_json_path, final_payload)
 

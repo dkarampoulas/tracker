@@ -835,7 +835,7 @@ def fetch_all_premier_league_data(
     shots_path, set_pieces_path = _fetch_statsbomb_pl_data(
         PL_DATA_DIR, max_sb_matches=max_sb_matches, force_refresh=force_refresh
     )
-    return {
+    result = {
         "fpl_teams": fpl_teams_path,
         "fpl_players": fpl_players_path,
         "pl_matches": matches_path,
@@ -843,6 +843,18 @@ def fetch_all_premier_league_data(
         "pl_shots": shots_path,
         "pl_set_pieces": set_pieces_path,
     }
+    try:
+        from src.data_ml.roster_resolver import fetch_premier_league_rosters
+
+        roster_path = fetch_premier_league_rosters(
+            output_csv=PL_DATA_DIR / "pl_squad_rosters_2025_26.csv",
+            force_refresh=force_refresh,
+            fpl_players_csv=fpl_players_path,
+        )
+        result["pl_squad_rosters"] = roster_path
+    except Exception as exc:
+        logger.warning("PL squad roster refresh skipped due to error: %s", exc)
+    return result
 
 
 if __name__ == "__main__":

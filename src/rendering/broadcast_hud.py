@@ -91,6 +91,16 @@ class BroadcastHUDRenderer:
     def _is_ref(player: TrackedPlayerFrame) -> bool:
         return player.role == "REF" or player.team_id == 2
 
+    @staticmethod
+    def _player_short_tag(player: TrackedPlayerFrame) -> str:
+        clean_name = player.player_name.strip() if isinstance(player.player_name, str) else ""
+        if clean_name and player.jersey_number:
+            surname = clean_name.split()[-1][:10]
+            return f"{surname} #{int(player.jersey_number)}"
+        if player.jersey_number:
+            return f"#{int(player.jersey_number)}"
+        return f"#{player.track_id}"
+
     def _m2px(
         self,
         homography: Any | None,
@@ -935,7 +945,7 @@ class BroadcastHUDRenderer:
             y1 = int(round(player.bbox_xyxy[1]))
             offset = int(round(26 * scale)) if player.has_ball else int(round(12 * scale))
             ty = max(int(round(64 * scale)), y1 - offset)
-            tag = f"#{player.track_id}  {player.speed_kmh:.1f} km/h"
+            tag = f"{self._player_short_tag(player)}  {player.speed_kmh:.1f} km/h"
             placed = self._place_text_if_free(
                 canvas,
                 tag,
@@ -965,7 +975,7 @@ class BroadcastHUDRenderer:
             fx, fy = int(round(player.foot_px[0])), int(round(player.foot_px[1]))
             self._place_text_if_free(
                 canvas,
-                f"#{player.track_id}",
+                self._player_short_tag(player),
                 (fx, fy + rad[1] + 9),
                 font_size=id_font,
                 color_bgr=COLOR_WHITE_BGR,

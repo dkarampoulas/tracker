@@ -226,6 +226,17 @@ def _get_hardware_profile() -> dict[str, Any]:
         }
 
 
+@st.cache_data
+def _get_available_clubs() -> list[dict[str, str]]:
+    try:
+        from src.data_ml.roster_resolver import SquadRosterResolver
+
+        clubs = SquadRosterResolver.list_available_clubs()
+        return [dict(c) for c in clubs] if clubs else []
+    except Exception:
+        return []
+
+
 # Header and sidebar dataset selector
 st.markdown(
     """
@@ -286,6 +297,19 @@ with st.sidebar:
     hw_c1, hw_c2 = st.columns(2)
     up_device = hw_c1.selectbox("Device", ["auto", "cuda:0", "cpu"], index=0)
     up_backend = hw_c2.selectbox("Backend", ["pytorch", "onnx"], index=0)
+    club_entries = _get_available_clubs()
+    club_options: dict[str, str | None] = {"Generic (No Roster)": None}
+    for c in club_entries:
+        c_code = str(c.get("code") or c.get("club_code") or "").strip()
+        c_name = str(c.get("name") or c.get("club_name") or c.get("short_name") or c_code).strip()
+        if c_code:
+            club_options[f"{c_code} - {c_name}"] = c_code
+    club_labels = list(club_options.keys())
+    cl_c1, cl_c2 = st.columns(2)
+    up_home_label = cl_c1.selectbox("Home Club", club_labels, index=0)
+    up_away_label = cl_c2.selectbox("Away Club", club_labels, index=0)
+    up_home_club = club_options[up_home_label]
+    up_away_club = club_options[up_away_label]
     if uploaded is not None and st.button("Run YOLO Tracking", use_container_width=True):
         with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
             tmp.write(uploaded.read())
@@ -295,7 +319,13 @@ with st.sidebar:
         def _cb(done: int, total: int, msg: str) -> None:
             prog.progress(min(1.0, done / max(1, total)), text=msg)
 
-        analyzer = MatchVideoAnalyzer(team_names={0: "TEAM A", 1: "TEAM B", 2: "REF"})
+        analyzer = MatchVideoAnalyzer(
+            team_names={
+                0: up_home_club or "TEAM A",
+                1: up_away_club or "TEAM B",
+                2: "REF",
+            }
+        )
         analyzer.analyze_video(
             video_path=tmp_in,
             output_video_path=str((OUTPUTS_DIR / "uploaded_match_tracked.mp4").as_posix()),
@@ -305,6 +335,8 @@ with st.sidebar:
             progress_cb=_cb,
             device=up_device,
             backend=up_backend,
+            home_club=up_home_club,
+            away_club=up_away_club,
         )
         prog.empty()
         st.success("Analysis complete. Select `Custom Uploaded Match` to inspect results.")
@@ -357,6 +389,15 @@ with tab1:
         with col_info:
             st.markdown("#### Match Summary")
             xg_status = "OK (Calibrated PL model)" if meta.get("xg_model_loaded") else "WARNING (Analytic fallback)"
+            id_meta = meta.get("identity")
+            id_html = ""
+            if isinstance(id_meta, dict):
+                id_html = (
+                    f"<br><b>Canonical Players:</b> {id_meta.get('canonical_identities', 0)}"
+                    f"<br><b>Re-ID Merges:</b> {id_meta.get('reid_merges', 0)}"
+                    f"<br><b>Confirmed Jerseys:</b> {id_meta.get('confirmed_jerseys', 0)}"
+                    f"<br><b>Resolved Names:</b> {id_meta.get('resolved_players', 0)}"
+                )
             st.markdown(
                 f"""
                 <div class="pv-card">
@@ -364,7 +405,7 @@ with tab1:
                   <b>Set-Pieces Detected:</b> {kpis['set_pieces_detected']}<br>
                   <b>Defensive Mistakes:</b> {kpis['total_mistakes']}<br>
                   <b>xG Model Status:</b> {xg_status}<br>
-                  <b>Tracked Players:</b> {len(summary.get('players', []))}
+                  <b>Tracked Players:</b> {len(summary.get('players', []))}{id_html}
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -600,8 +641,11 @@ with tab4:
         df_pl = pd.DataFrame(players_data)
         show_cols = [
             "track_id",
+            "jersey_number",
+            "player_name",
             "display_name",
             "team_id",
+            "reid_merges",
             "live_rating",
             "total_distance_m",
             "high_intensity_m",

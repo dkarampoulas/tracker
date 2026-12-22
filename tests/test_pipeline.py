@@ -513,3 +513,105 @@ def test_gpu_benchmark_artifact_valid() -> None:
             assert metrics["mean_ms"] > 0.0
 
 
+def test_pl_squad_roster_resolver_maps_club_jerseys() -> None:
+    from src.data_ml.roster_resolver import SquadRosterResolver
+
+    clubs = SquadRosterResolver.list_available_clubs()
+    assert len(clubs) >= 4
+    resolver = SquadRosterResolver(home_club="ARS", away_club="MCI")
+    ars7 = resolver.resolve(team_id=0, jersey_number=7)
+    assert ars7 is not None and ars7["jersey_number"] == 7
+    assert ars7["player_name"] is not None and "Saka" in ars7["player_name"]
+
+    mci9 = resolver.resolve(team_id=1, jersey_number=9)
+    assert mci9 is not None and mci9["jersey_number"] == 9
+    assert mci9["player_name"] is not None and "Haaland" in mci9["player_name"]
+
+    assert resolver.resolve(team_id=0, jersey_number=None) is None
+
+
+def test_jersey_ocr_cnn_recognizes_digits_and_rejects_blank() -> None:
+    from PIL import Image, ImageDraw, ImageFont
+    from src.cv.reid_ocr import JerseyNumberOCR
+
+    model_path = Path("data/models/jersey_ocr_cnn.pt")
+    if not model_path.exists():
+        pytest.skip("Jersey OCR CNN checkpoint not trained yet")
+
+    ocr = JerseyNumberOCR(model_path=str(model_path.as_posix()), device="auto", min_bbox_height_px=44, conf_threshold=0.75, auto_train=False)
+
+    def _make_player_frame(num_text: str | None) -> tuple[np.ndarray, tuple[float, float, float, float]]:
+        img = Image.new("RGB", (200, 260), (42, 118, 52))
+        draw = ImageDraw.Draw(img)
+        # Red jersey torso
+        draw.rectangle([62, 58, 138, 168], fill=(195, 22, 34))
+        if num_text:
+            try:
+                font = ImageFont.truetype("C:/Windows/Fonts/arialbd.ttf", 40)
+            except OSError:
+                font = ImageFont.load_default()
+            bbox = draw.textbbox((0, 0), num_text, font=font)
+            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            draw.text((100 - tw // 2, 102 - th // 2 - bbox[1]), num_text, font=font, fill=(248, 248, 248))
+        bgr = cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2BGR)
+        return bgr, (55.0, 40.0, 145.0, 225.0)
+
+    fr_7, box_7 = _make_player_frame("7")
+    fr_10, box_10 = _make_player_frame("10")
+    fr_blank, box_b = _make_player_frame(None)
+
+    pred_7, conf_7 = ocr.predict_crops(fr_7, [box_7])[0]
+    pred_10, conf_10 = ocr.predict_crops(fr_10, [box_10])[0]
+    pred_b, _ = ocr.predict_crops(fr_blank, [box_b])[0]
+
+    assert pred_7 == 7 and conf_7 >= 0.75
+    assert pred_10 == 10 and conf_10 >= 0.75
+    assert pred_b is None
+
+
+def test_reid_recovers_canonical_id_after_occlusion() -> None:
+    from src.cv.reid_ocr import PlayerReIDAndOCRManager
+    from src.data_ml.roster_resolver import SquadRosterResolver
+
+    # Build a synthetic textured player patch (head/torso/legs stripes)
+    frame = np.full((360, 480, 3), (42, 122, 52), dtype=np.uint8)
+    # Player A: dark hair, red torso, white shorts/boots
+    cv2.rectangle(frame, (120, 90), (168, 128), (35, 30, 30), -1)
+    cv2.rectangle(frame, (112, 128), (176, 200), (25, 25, 210), -1)
+    cv2.rectangle(frame, (118, 200), (170, 265), (240, 240, 245), -1)
+    # Player B: blonde hair, red torso, dark shorts/boots (same teammate kit!)
+    cv2.rectangle(frame, (320, 90), (368, 128), (70, 195, 225), -1)
+    cv2.rectangle(frame, (312, 128), (376, 200), (25, 25, 210), -1)
+    cv2.rectangle(frame, (318, 200), (370, 265), (25, 28, 35), -1)
+
+    resolver = SquadRosterResolver(custom_rosters={0: {7: "Bukayo Saka", 9: "Gabriel Jesus"}})
+    mgr = PlayerReIDAndOCRManager(
+        fps=25.0,
+        device="auto",
+        reid_stride=1,
+        ocr_stride=1,
+        max_dormant_s=10.0,
+        similarity_threshold=0.62,
+        roster_resolver=resolver,
+        enable_reid=True,
+        enable_ocr=False,
+    )
+
+    p1 = {"track_id": 10, "team_id": 0, "role": "PLAYER", "bbox_xyxy": (110.0, 88.0, 178.0, 268.0), "foot_px": (144.0, 268.0)}
+    p2 = {"track_id": 20, "team_id": 0, "role": "PLAYER", "bbox_xyxy": (310.0, 88.0, 378.0, 268.0), "foot_px": (344.0, 268.0)}
+    out0, _ = mgr.update(0, frame, [p1, p2], pitch_coords_m={10: (40.0, 25.0), 20: (60.0, 40.0)})
+    assert {p["track_id"] for p in out0} == {10, 20}
+
+    # Occlude Player 10 for 10 frames (0.4s)
+    for fi in range(1, 11):
+        mgr.update(fi, frame, [p2], pitch_coords_m={20: (60.0, 40.0)})
+
+    # Player 10 reappears with a brand-new ByteTrack raw ID 99 near last location
+    p1_re = {"track_id": 99, "team_id": 0, "role": "PLAYER", "bbox_xyxy": (112.0, 88.0, 180.0, 268.0), "foot_px": (146.0, 268.0)}
+    out_re, _ = mgr.update(11, frame, [p1_re, p2], pitch_coords_m={99: (41.2, 25.5), 20: (60.0, 40.0)})
+    by_raw = {p["raw_track_id"]: p["track_id"] for p in out_re}
+    assert by_raw[99] == 10
+    assert mgr.get_summary()["reid_merges"] >= 1
+
+
+

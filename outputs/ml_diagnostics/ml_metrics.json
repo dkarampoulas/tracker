@@ -1,0 +1,580 @@
+{
+  "generated_at_utc": "2026-12-22T12:26:59.696311+00:00",
+  "sklearn_version": "1.7.2",
+  "selected_model": "hgb_raw",
+  "selection_criterion": "Lowest leak-free 5-fold GroupKFold CV Brier Score on train (tie-break: CV Log-Loss); avoids in-sample calibration optimism",
+  "data_audit": {
+    "raw_rows": 9908,
+    "raw_matches": 380,
+    "clean_rows": 9908,
+    "clean_matches": 380,
+    "dropped_rows": 0,
+    "dropped_breakdown": {
+      "missing_or_invalid_target": 0,
+      "missing_core_geometry_or_match_id": 0,
+      "negative_distance_or_count": 0,
+      "out_of_pitch_bounds": 0
+    },
+    "duplicate_rows_detected": 0,
+    "goals_total": 988,
+    "goal_rate": 0.0997,
+    "data_sources": [
+      "statsbomb_open_data_pl_2015_16"
+    ],
+    "missing_columns_raw": {
+      "closest_defender_m": {
+        "missing_count": 73,
+        "missing_pct": 0.74
+      },
+      "gk_distance_m": {
+        "missing_count": 86,
+        "missing_pct": 0.87
+      }
+    },
+    "missing_by_play_pattern": {
+      "From Corner": {
+        "n_shots": 1669,
+        "closest_defender_missing": 0,
+        "gk_distance_missing": 5
+      },
+      "From Free Kick": {
+        "n_shots": 1830,
+        "closest_defender_missing": 0,
+        "gk_distance_missing": 1
+      },
+      "Open Play": {
+        "n_shots": 6307,
+        "closest_defender_missing": 0,
+        "gk_distance_missing": 7
+      },
+      "Other": {
+        "n_shots": 11,
+        "closest_defender_missing": 0,
+        "gk_distance_missing": 0
+      },
+      "Penalty": {
+        "n_shots": 91,
+        "closest_defender_missing": 73,
+        "gk_distance_missing": 73
+      }
+    },
+    "play_pattern_counts": {
+      "Open Play": 6307,
+      "From Free Kick": 1830,
+      "From Corner": 1669,
+      "Penalty": 91,
+      "Other": 11
+    },
+    "dtypes": {
+      "match_id": "int64",
+      "team": "object",
+      "player": "object",
+      "minute": "int64",
+      "x_m": "float64",
+      "y_m": "float64",
+      "distance_m": "float64",
+      "goal_angle_deg": "float64",
+      "closest_defender_m": "float64",
+      "defenders_in_cone": "int64",
+      "gk_distance_m": "float64",
+      "is_header": "int64",
+      "play_pattern": "object",
+      "sb_play_pattern": "object",
+      "shot_type": "object",
+      "statsbomb_xg": "float64",
+      "is_goal": "int64",
+      "data_source": "object"
+    }
+  },
+  "imputation_medians_train": {
+    "closest_defender_m_non_penalty": 2.0419,
+    "gk_distance_m_non_penalty": 13.2438,
+    "closest_defender_m_penalty": 11.0,
+    "gk_distance_m_penalty": 11.0
+  },
+  "splits": {
+    "train": {
+      "n_matches": 266,
+      "n_shots": 6896,
+      "n_goals": 681,
+      "goal_rate": 0.0988
+    },
+    "validation": {
+      "n_matches": 57,
+      "n_shots": 1452,
+      "n_goals": 147,
+      "goal_rate": 0.1012
+    },
+    "test": {
+      "n_matches": 57,
+      "n_shots": 1560,
+      "n_goals": 160,
+      "goal_rate": 0.1026
+    }
+  },
+  "train_group_kfold_5_cv": {
+    "dummy_prior": {
+      "roc_auc_mean": 0.5,
+      "roc_auc_std": 0.0,
+      "pr_auc_mean": 0.09875,
+      "pr_auc_std": 0.00522,
+      "brier_score_mean": 0.08902,
+      "brier_score_std": 0.00419,
+      "log_loss_mean": 0.32242,
+      "log_loss_std": 0.01157
+    },
+    "logistic_regression": {
+      "roc_auc_mean": 0.79417,
+      "roc_auc_std": 0.01407,
+      "pr_auc_mean": 0.40111,
+      "pr_auc_std": 0.03439,
+      "brier_score_mean": 0.07395,
+      "brier_score_std": 0.00516,
+      "log_loss_mean": 0.26223,
+      "log_loss_std": 0.01614
+    },
+    "hgb_raw": {
+      "roc_auc_mean": 0.7915,
+      "roc_auc_std": 0.01805,
+      "pr_auc_mean": 0.40365,
+      "pr_auc_std": 0.03003,
+      "brier_score_mean": 0.07361,
+      "brier_score_std": 0.00538,
+      "log_loss_mean": 0.26221,
+      "log_loss_std": 0.01718
+    }
+  },
+  "validation_metrics": {
+    "dummy_prior": {
+      "roc_auc": 0.5,
+      "pr_auc": 0.1012,
+      "brier_score": 0.091,
+      "log_loss": 0.32783,
+      "ece_10bin": 0.00249,
+      "predicted_xg_sum": 143.39,
+      "actual_goals_sum": 147,
+      "xg_to_goals_ratio": 0.9754,
+      "pearson_r_vs_statsbomb": null,
+      "mae_vs_statsbomb": null
+    },
+    "logistic_regression": {
+      "roc_auc": 0.8043,
+      "pr_auc": 0.4606,
+      "brier_score": 0.07155,
+      "log_loss": 0.2553,
+      "ece_10bin": 0.01221,
+      "predicted_xg_sum": 146.14,
+      "actual_goals_sum": 147,
+      "xg_to_goals_ratio": 0.9942,
+      "pearson_r_vs_statsbomb": 0.8911,
+      "mae_vs_statsbomb": 0.03419
+    },
+    "hgb_raw": {
+      "roc_auc": 0.8162,
+      "pr_auc": 0.4711,
+      "brier_score": 0.0709,
+      "log_loss": 0.25239,
+      "ece_10bin": 0.01083,
+      "predicted_xg_sum": 145.13,
+      "actual_goals_sum": 147,
+      "xg_to_goals_ratio": 0.9873,
+      "pearson_r_vs_statsbomb": 0.9116,
+      "mae_vs_statsbomb": 0.03196
+    },
+    "hgb_sigmoid_calibrated": {
+      "roc_auc": 0.8162,
+      "pr_auc": 0.4711,
+      "brier_score": 0.07063,
+      "log_loss": 0.25143,
+      "ece_10bin": 0.00822,
+      "predicted_xg_sum": 147.01,
+      "actual_goals_sum": 147,
+      "xg_to_goals_ratio": 1.0001,
+      "pearson_r_vs_statsbomb": 0.9136,
+      "mae_vs_statsbomb": 0.03333
+    },
+    "hgb_isotonic_calibrated": {
+      "roc_auc": 0.8265,
+      "pr_auc": 0.4573,
+      "brier_score": 0.06888,
+      "log_loss": 0.24267,
+      "ece_10bin": 0.0,
+      "predicted_xg_sum": 147.0,
+      "actual_goals_sum": 147,
+      "xg_to_goals_ratio": 1.0,
+      "pearson_r_vs_statsbomb": 0.9098,
+      "mae_vs_statsbomb": 0.03608
+    }
+  },
+  "test_metrics": {
+    "dummy_prior": {
+      "roc_auc": 0.5,
+      "pr_auc": 0.1026,
+      "brier_score": 0.09206,
+      "log_loss": 0.33076,
+      "ece_10bin": 0.00381,
+      "predicted_xg_sum": 154.05,
+      "actual_goals_sum": 160,
+      "xg_to_goals_ratio": 0.9628,
+      "pearson_r_vs_statsbomb": null,
+      "mae_vs_statsbomb": null
+    },
+    "logistic_regression": {
+      "roc_auc": 0.7813,
+      "pr_auc": 0.3924,
+      "brier_score": 0.07731,
+      "log_loss": 0.27292,
+      "ece_10bin": 0.01099,
+      "predicted_xg_sum": 159.22,
+      "actual_goals_sum": 160,
+      "xg_to_goals_ratio": 0.9951,
+      "pearson_r_vs_statsbomb": 0.8845,
+      "mae_vs_statsbomb": 0.03397
+    },
+    "hgb_raw": {
+      "roc_auc": 0.7842,
+      "pr_auc": 0.3922,
+      "brier_score": 0.07731,
+      "log_loss": 0.27247,
+      "ece_10bin": 0.00465,
+      "predicted_xg_sum": 158.01,
+      "actual_goals_sum": 160,
+      "xg_to_goals_ratio": 0.9876,
+      "pearson_r_vs_statsbomb": 0.8914,
+      "mae_vs_statsbomb": 0.03247
+    },
+    "hgb_sigmoid_calibrated": {
+      "roc_auc": 0.7842,
+      "pr_auc": 0.3922,
+      "brier_score": 0.07758,
+      "log_loss": 0.27312,
+      "ece_10bin": 0.0112,
+      "predicted_xg_sum": 160.11,
+      "actual_goals_sum": 160,
+      "xg_to_goals_ratio": 1.0007,
+      "pearson_r_vs_statsbomb": 0.8927,
+      "mae_vs_statsbomb": 0.03425
+    },
+    "hgb_isotonic_calibrated": {
+      "roc_auc": 0.7794,
+      "pr_auc": 0.3577,
+      "brier_score": 0.0785,
+      "log_loss": 0.28901,
+      "ece_10bin": 0.01609,
+      "predicted_xg_sum": 159.58,
+      "actual_goals_sum": 160,
+      "xg_to_goals_ratio": 0.9974,
+      "pearson_r_vs_statsbomb": 0.8827,
+      "mae_vs_statsbomb": 0.03738
+    }
+  },
+  "test_bootstrap_95_ci": {
+    "dummy_prior": {
+      "roc_auc": {
+        "point": 0.5,
+        "ci_low": 0.5,
+        "ci_high": 0.5
+      },
+      "pr_auc": {
+        "point": 0.1026,
+        "ci_low": 0.08718,
+        "ci_high": 0.11796
+      },
+      "brier_score": {
+        "point": 0.09206,
+        "ci_low": 0.07971,
+        "ci_high": 0.10442
+      },
+      "log_loss": {
+        "point": 0.33076,
+        "ci_low": 0.29674,
+        "ci_high": 0.36481
+      }
+    },
+    "logistic_regression": {
+      "roc_auc": {
+        "point": 0.7813,
+        "ci_low": 0.74292,
+        "ci_high": 0.81963
+      },
+      "pr_auc": {
+        "point": 0.3924,
+        "ci_low": 0.31834,
+        "ci_high": 0.46449
+      },
+      "brier_score": {
+        "point": 0.07731,
+        "ci_low": 0.06701,
+        "ci_high": 0.08794
+      },
+      "log_loss": {
+        "point": 0.27292,
+        "ci_low": 0.24221,
+        "ci_high": 0.30402
+      }
+    },
+    "hgb_raw": {
+      "roc_auc": {
+        "point": 0.7842,
+        "ci_low": 0.74418,
+        "ci_high": 0.82145
+      },
+      "pr_auc": {
+        "point": 0.3922,
+        "ci_low": 0.31782,
+        "ci_high": 0.46729
+      },
+      "brier_score": {
+        "point": 0.07731,
+        "ci_low": 0.06681,
+        "ci_high": 0.08784
+      },
+      "log_loss": {
+        "point": 0.27247,
+        "ci_low": 0.24097,
+        "ci_high": 0.30451
+      }
+    },
+    "hgb_sigmoid_calibrated": {
+      "roc_auc": {
+        "point": 0.7842,
+        "ci_low": 0.74418,
+        "ci_high": 0.82145
+      },
+      "pr_auc": {
+        "point": 0.3922,
+        "ci_low": 0.31782,
+        "ci_high": 0.46729
+      },
+      "brier_score": {
+        "point": 0.07758,
+        "ci_low": 0.06712,
+        "ci_high": 0.08816
+      },
+      "log_loss": {
+        "point": 0.27312,
+        "ci_low": 0.24105,
+        "ci_high": 0.30667
+      }
+    },
+    "hgb_isotonic_calibrated": {
+      "roc_auc": {
+        "point": 0.7794,
+        "ci_low": 0.74052,
+        "ci_high": 0.81739
+      },
+      "pr_auc": {
+        "point": 0.3577,
+        "ci_low": 0.28923,
+        "ci_high": 0.43085
+      },
+      "brier_score": {
+        "point": 0.0785,
+        "ci_low": 0.06793,
+        "ci_high": 0.0891
+      },
+      "log_loss": {
+        "point": 0.28901,
+        "ci_low": 0.25057,
+        "ci_high": 0.32843
+      }
+    }
+  },
+  "slice_analysis_test": {
+    "by_play_pattern": [
+      {
+        "slice": "Open Play",
+        "n_shots": 1013,
+        "n_goals": 95,
+        "actual_goal_rate": 0.0938,
+        "mean_pred_xg": 0.1023,
+        "calibration_diff": 0.0085,
+        "statsbomb_xg_mean": 0.0995,
+        "brier_score": 0.0761,
+        "log_loss": 0.26525,
+        "roc_auc": 0.7873
+      },
+      {
+        "slice": "From Corner",
+        "n_shots": 245,
+        "n_goals": 22,
+        "actual_goal_rate": 0.0898,
+        "mean_pred_xg": 0.0796,
+        "calibration_diff": -0.0102,
+        "statsbomb_xg_mean": 0.0913,
+        "brier_score": 0.07153,
+        "log_loss": 0.25951,
+        "roc_auc": 0.7503
+      },
+      {
+        "slice": "From Free Kick",
+        "n_shots": 285,
+        "n_goals": 30,
+        "actual_goal_rate": 0.1053,
+        "mean_pred_xg": 0.0812,
+        "calibration_diff": -0.024,
+        "statsbomb_xg_mean": 0.0757,
+        "brier_score": 0.08916,
+        "log_loss": 0.31432,
+        "roc_auc": 0.7145
+      },
+      {
+        "slice": "Penalty",
+        "n_shots": 15,
+        "n_goals": 13,
+        "actual_goal_rate": 0.8667,
+        "mean_pred_xg": 0.7762,
+        "calibration_diff": -0.0904,
+        "statsbomb_xg_mean": 0.7835,
+        "brier_score": 0.03783,
+        "log_loss": 0.20515,
+        "roc_auc": 1.0
+      },
+      {
+        "slice": "Other",
+        "n_shots": 2,
+        "n_goals": 0,
+        "actual_goal_rate": 0.0,
+        "mean_pred_xg": 0.0579,
+        "calibration_diff": 0.0579,
+        "statsbomb_xg_mean": 0.0498,
+        "brier_score": 0.00388,
+        "log_loss": 0.0599,
+        "roc_auc": null
+      }
+    ],
+    "by_distance_zone": [
+      {
+        "slice": "Inside Box (<=16.5m)",
+        "n_shots": 824,
+        "n_goals": 133,
+        "actual_goal_rate": 0.1614,
+        "mean_pred_xg": 0.1588,
+        "calibration_diff": -0.0026,
+        "statsbomb_xg_mean": 0.1566,
+        "brier_score": 0.11536,
+        "log_loss": 0.3837,
+        "roc_auc": 0.7319
+      },
+      {
+        "slice": "Outside Box (>16.5m)",
+        "n_shots": 736,
+        "n_goals": 27,
+        "actual_goal_rate": 0.0367,
+        "mean_pred_xg": 0.0369,
+        "calibration_diff": 0.0002,
+        "statsbomb_xg_mean": 0.0373,
+        "brier_score": 0.03471,
+        "log_loss": 0.14794,
+        "roc_auc": 0.7312
+      }
+    ],
+    "by_body_part": [
+      {
+        "slice": "Foot / Other (is_header=0)",
+        "n_shots": 1302,
+        "n_goals": 126,
+        "actual_goal_rate": 0.0968,
+        "mean_pred_xg": 0.0974,
+        "calibration_diff": 0.0006,
+        "statsbomb_xg_mean": 0.0983,
+        "brier_score": 0.07182,
+        "log_loss": 0.25564,
+        "roc_auc": 0.7989
+      },
+      {
+        "slice": "Header (is_header=1)",
+        "n_shots": 258,
+        "n_goals": 34,
+        "actual_goal_rate": 0.1318,
+        "mean_pred_xg": 0.1209,
+        "calibration_diff": -0.0109,
+        "statsbomb_xg_mean": 0.1106,
+        "brier_score": 0.10502,
+        "log_loss": 0.3574,
+        "roc_auc": 0.7074
+      }
+    ]
+  },
+  "permutation_importance_test": [
+    {
+      "feature": "num__goal_angle_deg",
+      "importance_mean": 0.03208,
+      "importance_std": 0.00288
+    },
+    {
+      "feature": "num__gk_distance_m",
+      "importance_mean": 0.02115,
+      "importance_std": 0.00278
+    },
+    {
+      "feature": "num__defenders_in_cone",
+      "importance_mean": 0.01189,
+      "importance_std": 0.0019
+    },
+    {
+      "feature": "num__closest_defender_m",
+      "importance_mean": 0.01133,
+      "importance_std": 0.00177
+    },
+    {
+      "feature": "bin__is_header",
+      "importance_mean": 0.00163,
+      "importance_std": 0.00138
+    },
+    {
+      "feature": "bin__gk_distance_missing",
+      "importance_mean": 0.00051,
+      "importance_std": 0.00012
+    },
+    {
+      "feature": "num__distance_m",
+      "importance_mean": 0.00024,
+      "importance_std": 0.00053
+    },
+    {
+      "feature": "cat__play_pattern_Open Play",
+      "importance_mean": 0.00016,
+      "importance_std": 0.00052
+    },
+    {
+      "feature": "cat__play_pattern_From Corner",
+      "importance_mean": 8e-05,
+      "importance_std": 0.00024
+    },
+    {
+      "feature": "bin__closest_defender_missing",
+      "importance_mean": 0.0,
+      "importance_std": 0.0
+    },
+    {
+      "feature": "cat__play_pattern_From Free Kick",
+      "importance_mean": 0.0,
+      "importance_std": 1e-05
+    },
+    {
+      "feature": "cat__play_pattern_Penalty",
+      "importance_mean": 0.0,
+      "importance_std": 0.0
+    },
+    {
+      "feature": "cat__play_pattern_Other",
+      "importance_mean": 0.0,
+      "importance_std": 0.0
+    }
+  ],
+  "operational_metrics": {
+    "training_time_s": 18.726,
+    "model_size_kb": 143.62,
+    "single_shot_latency_ms": 1.183,
+    "model_path": "data\\models\\pl_xg_model.joblib"
+  },
+  "artifacts": {
+    "model_joblib": "data\\models\\pl_xg_model.joblib",
+    "metrics_json": "outputs\\ml_diagnostics\\ml_metrics.json",
+    "evaluation_report_md": "outputs\\ml_diagnostics\\ml_evaluation_report.md",
+    "plot_calibration_roc": "outputs\\ml_diagnostics\\xg_calibration_and_roc.png",
+    "plot_spatial_surface": "outputs\\ml_diagnostics\\xg_spatial_pitch_surface.png",
+    "plot_team_benchmarks": "outputs\\ml_diagnostics\\pl_team_benchmarks.png"
+  }
+}

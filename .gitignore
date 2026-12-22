@@ -1,0 +1,43 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches and artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Large model weights, videos, and raw downloaded datasets
+data/models/*.pt
+!data/models/pl_xg_model.joblib
+data/videos/*.mp4
+data/videos/*.avi
+data/videos/*.mov
+data/videos/*.calib.json
+data/premier_league/*.csv
+
+# Generated local video renders and runtime telemetry
+outputs/*.mp4
+outputs/previews/
+outputs/warehouse/
+outputs/*_summary.json
+outputs/*_players.csv
+outputs/live_telemetry.json
+!outputs/ml_diagnostics/ml_evaluation_report.md
+!outputs/ml_diagnostics/ml_metrics.json
+
+# Keep curated documentation figures
+!docs/assets/*.png
+
+# Temp and local env files
+*.part
+.env
+.DS_Store
+Thumbs.db

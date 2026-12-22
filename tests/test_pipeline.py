@@ -1,0 +1,411 @@
+"""Automated test suite for Premier League Match Tracker."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+from src.cloud.gcp_warehouse import MatchWarehouseExporter
+from src.config import (
+    GOAL_CENTER_Y_M,
+    PITCH_LENGTH_M,
+    PITCH_WIDTH_M,
+)
+from src.cv.homography import PitchHomographyEstimator
+from src.data_ml.xg_model import PremierLeagueXGPredictor
+from src.rendering.live_capture import LiveMatchOverlayEngine
+from src.schemas import BallFrameState, TacticalMistake, TeamTacticalLine, TrackedPlayerFrame
+from src.tactics.live_metrics import LiveBiomechanicsAndTacticsEngine
+from src.tactics.player_ratings import PlayerRatingsAndStatsAggregator
+from src.tactics.set_piece_analyzer import SetPieceAnalyzer
+from src.tactics.shot_replay_analyzer import ShotAndReplayAnalyzer, compute_goal_angle_deg
+
+
+def _make_player(
+    track_id: int,
+    team_id: int,
+    x_m: float,
+    y_m: float,
+    role: str = "PLAYER",
+) -> TrackedPlayerFrame:
+    return TrackedPlayerFrame(
+        track_id=track_id,
+        team_id=team_id,
+        role=role,
+        bbox_xyxy=(100.0, 100.0, 130.0, 180.0),
+        foot_px=(115.0, 180.0),
+        pitch_xy_m=(x_m, y_m),
+        contour_px=[(100, 100), (130, 100), (130, 180), (100, 180)],
+    )
+
+
+def test_goal_angle_exact_penalty_spot_geometry() -> None:
+    expected = math.degrees(2.0 * math.atan(3.66 / 11.0))  # 36.8074°
+    actual = compute_goal_angle_deg((94.0, GOAL_CENTER_Y_M), PITCH_LENGTH_M)
+    assert math.isclose(actual, expected, abs_tol=0.05)
+
+    # Opposite goal symmetry
+    actual_left = compute_goal_angle_deg((11.0, GOAL_CENTER_Y_M), 0.0)
+    assert math.isclose(actual_left, expected, abs_tol=0.05)
+
+    # Narrow angle from near corner flag must be far smaller than penalty spot
+    narrow = compute_goal_angle_deg((103.0, 2.0), PITCH_LENGTH_M)
+    assert narrow < 5.0
+
+
+def test_homography_round_trip_accuracy() -> None:
+    hom = PitchHomographyEstimator(pitch_model_path=None)
+    src_px = np.array(
+        [
+            [260.0, 150.0],
+            [1020.0, 150.0],
+            [1210.0, 640.0],
+            [70.0, 640.0],
+        ],
+        dtype=np.float64,
+    )
+    dst_m = np.array(
+        [
+            [0.0, 0.0],
+            [PITCH_LENGTH_M, 0.0],
+            [PITCH_LENGTH_M, PITCH_WIDTH_M],
+            [0.0, PITCH_WIDTH_M],
+        ],
+        dtype=np.float64,
+    )
+    hom.set_calibration_points(src_px, dst_m)
+    assert hom.is_calibrated
+
+    test_pts_m = np.array(
+        [[16.5, 13.84], [52.5, 34.0], [94.0, 34.0], [88.5, 54.16]],
+        dtype=np.float64,
+    )
+    projected_px = hom.meters_to_px(test_pts_m)
+    recovered_m = hom.px_to_meters(projected_px)
+    max_err_m = float(np.max(np.abs(recovered_m - test_pts_m)))
+    assert max_err_m < 0.05, f"Homography round-trip error {max_err_m:.4f}m >= 0.05m"
+
+
+def test_defensive_line_height_and_back_line_width() -> None:
+    eng = LiveBiomechanicsAndTacticsEngine(fps=25.0)
+    players = [
+        _make_player(1, 0, 10.0, 34.0, role="GK"),
+        _make_player(2, 0, 30.0, 16.0),
+        _make_player(3, 0, 32.0, 28.0),
+        _make_player(4, 0, 30.0, 40.0),
+        _make_player(5, 0, 32.0, 52.0),
+        _make_player(10, 1, 95.0, 34.0, role="GK"),
+        _make_player(11, 1, 70.0, 18.0),
+        _make_player(12, 1, 72.0, 29.0),
+        _make_player(13, 1, 72.0, 40.0),
+        _make_player(14, 1, 70.0, 50.0),
+    ]
+    out = eng.update(
+        frame_idx=0,
+        timestamp_s=0.0,
+        players=players,
+        ball_pitch_xy_m=(52.5, 34.0),
+        defending_goal_x={0: 0.0, 1: 105.0},
+    )
+    line_a = out["team_lines"][0]
+    line_b = out["team_lines"][1]
+    assert math.isclose(line_a.line_height_m, 31.0, abs_tol=0.1)
+    assert math.isclose(line_a.back_line_width_m, 36.0, abs_tol=0.1)
+    assert math.isclose(line_b.line_height_m, 34.0, abs_tol=0.1)
+    assert math.isclose(line_b.back_line_width_m, 32.0, abs_tol=0.1)
+
+
+def test_shot_detection_and_replay_tactical_mistakes() -> None:
+    analyzer = ShotAndReplayAnalyzer(fps=25.0, cooldown_s=2.0)
+    players = [
+        _make_player(9, 0, 88.0, 34.0),  # unmarked shooter
+        _make_player(1, 1, 103.5, 34.0, role="GK"),
+        _make_player(20, 1, 89.0, 22.0),  # wide gap left CB
+        _make_player(21, 1, 89.0, 45.0),  # wide gap right CB (23m apart!)
+        _make_player(22, 1, 93.0, 52.0),  # broken line depth (+4m deeper)
+    ]
+    # Build brief history then strike
+    for f in range(5):
+        ball = BallFrameState(
+            pitch_xy_m=(88.0 + f * 0.1, 34.0),
+            speed_mps=3.0,
+            speed_kmh=10.8,
+            possessing_team=0,
+            possessing_player_id=9,
+        )
+        analyzer.update(f, f / 25.0, players, ball, (3.0, 0.0), {}, {0: 0.0, 1: 105.0})
+
+    shot_ball = BallFrameState(
+        pitch_xy_m=(88.5, 34.0),
+        speed_mps=27.0,
+        speed_kmh=97.2,
+        possessing_team=0,
+        possessing_player_id=9,
+    )
+    def_line = TeamTacticalLine(
+        team_id=1,
+        line_height_m=15.0,
+        back_line_width_m=30.0,
+        defender_ids=[20, 21, 22],
+        defender_points_m=[(89.0, 22.0), (89.0, 45.0), (93.0, 52.0)],
+        adjacent_gaps_m=[23.0, 8.06],
+    )
+    shot = analyzer.update(
+        frame_idx=5,
+        timestamp_s=0.2,
+        players=players,
+        ball=shot_ball,
+        ball_velocity_mps=(27.0, 0.5),
+        team_lines={1: def_line},
+        defending_goal_x={0: 0.0, 1: 105.0},
+    )
+    assert shot is not None
+    assert shot.shot_speed_kmh > 90.0
+    assert shot.on_target is True
+    assert shot.closest_defender_m > 5.0
+    mistake_types = {m.mistake_type for m in shot.mistakes}
+    assert "UNMARKED_ATTACKER" in mistake_types
+    assert "DEFENSIVE_GAP" in mistake_types
+    assert "BROKEN_LINE_DEPTH" in mistake_types
+
+
+def test_set_piece_foul_wall_and_corner_gaps() -> None:
+    sp_eng = SetPieceAnalyzer(fps=25.0)
+    # Free-kick at (82, 34) with 2-man wall illegally at 7.5m (<9.15m) + unmarked & goal-side error
+    fk_players = [
+        _make_player(10, 0, 81.2, 34.0),  # taker
+        _make_player(9, 0, 96.0, 44.0),   # unmarked far-post runner
+        _make_player(7, 0, 93.5, 25.0),   # runner beating defender goal-side
+        _make_player(1, 1, 103.8, 34.0, role="GK"),
+        _make_player(20, 1, 89.5, 33.4),  # wall 7.5m
+        _make_player(21, 1, 89.5, 34.6),  # wall 7.5m
+        _make_player(22, 1, 91.5, 25.2),  # wrong goal-side of #7 (further from goal!)
+    ]
+    fk = sp_eng.analyze_snapshot(
+        frame_idx=250,
+        timestamp_s=10.0,
+        set_piece_type="FOUL_FREE_KICK",
+        attacking_team=0,
+        ball_xy_m=(82.0, 34.0),
+        players=fk_players,
+        target_goal_x_m=105.0,
+    )
+    assert fk.taker_id == 10
+    assert fk.wall_distance_m is not None and fk.wall_distance_m < 9.0
+    assert fk.wall_compliant_915m is False
+    assert len(fk.unmarked_attackers) >= 1
+    assert len(fk.out_of_position_defenders) >= 1
+    assert any(m.mistake_type == "GOAL_SIDE_ERROR" for m in fk.mistakes)
+
+    # Corner at (104.2, 0.8) with big central gap
+    corner_players = [
+        _make_player(7, 0, 104.2, 0.8),   # taker
+        _make_player(9, 0, 95.0, 46.0),   # unmarked far-post attacker
+        _make_player(1, 1, 104.0, 34.0, role="GK"),
+        _make_player(20, 1, 98.0, 22.0),
+        _make_player(21, 1, 97.5, 24.5),
+    ]
+    corner = sp_eng.analyze_snapshot(
+        frame_idx=340,
+        timestamp_s=13.6,
+        set_piece_type="CORNER",
+        attacking_team=0,
+        ball_xy_m=(104.2, 0.8),
+        players=corner_players,
+        target_goal_x_m=105.0,
+    )
+    assert corner.set_piece_type == "CORNER"
+    assert corner.taker_id == 7
+    assert len(corner.defensive_gaps) >= 1
+    assert corner.defensive_gaps[0]["area_m2"] >= 10.0
+
+
+def test_player_ratings_and_most_mistakes_leaderboard() -> None:
+    agg = PlayerRatingsAndStatsAggregator()
+    agg.record_pass(10, 0, completed=True)
+    agg.record_pass(10, 0, completed=True)
+    agg.record_interception(20, 1)
+    for _ in range(3):
+        agg.record_mistake(
+            TacticalMistake(
+                mistake_type="UNMARKED_ATTACKER",
+                responsible_player_ids=[22],
+                team_id=1,
+                metric_value=4.2,
+                metric_unit="m",
+                title_gr="Αμαρκάριστος",
+                description_gr="Τεστ",
+            )
+        )
+    agg.record_mistake(
+        TacticalMistake(
+            mistake_type="DEFENSIVE_GAP",
+            responsible_player_ids=[20],
+            team_id=1,
+            metric_value=11.0,
+            metric_unit="m",
+            title_gr="Κενό",
+            description_gr="Τεστ",
+        )
+    )
+    board = agg.get_most_mistakes_leaderboard()
+    assert board[0].track_id == 22
+    assert board[0].mistakes_total == 3
+    for p in board:
+        assert 3.0 <= p.live_rating <= 10.0
+
+
+def test_calibrated_pl_xg_model_sanity_and_baseline() -> None:
+    model_path = Path("data/models/pl_xg_model.joblib")
+    metrics_path = Path("outputs/ml_diagnostics/ml_metrics.json")
+    assert model_path.exists(), "Trained PL xG model missing"
+    assert metrics_path.exists(), "ML metrics JSON missing"
+
+    predictor = PremierLeagueXGPredictor(model_path)
+    high_xg = predictor.predict_shot_xg(
+        distance_m=11.0,
+        goal_angle_deg=36.8,
+        closest_defender_m=5.0,
+        defenders_in_cone=0,
+        gk_distance_m=9.0,
+        play_pattern="Open Play",
+    )
+    low_xg = predictor.predict_shot_xg(
+        distance_m=30.0,
+        goal_angle_deg=9.0,
+        closest_defender_m=1.2,
+        defenders_in_cone=2,
+        gk_distance_m=28.0,
+        play_pattern="Open Play",
+    )
+    assert high_xg > low_xg * 4.0
+    assert 0.0 < low_xg < high_xg < 1.0
+
+    with open(metrics_path, encoding="utf-8") as f:
+        metrics = json.load(f)
+    selected = metrics["selected_model"]
+    dummy_brier = metrics["test_metrics"]["dummy_prior"]["brier_score"]
+    sel_brier = metrics["test_metrics"][selected]["brier_score"]
+    assert sel_brier < dummy_brier
+
+
+@pytest.mark.parametrize(
+    "video_path,summary_path",
+    [
+        ("outputs/pl_4phase_analyzed.mp4", "outputs/pl_4phase_summary.json"),
+        ("outputs/real_match_tracked.mp4", "outputs/real_match_summary.json"),
+    ],
+)
+def test_rendered_h264_videos_and_summaries_valid(video_path: str, summary_path: str) -> None:
+    vp = Path(video_path)
+    sp = Path(summary_path)
+    if not vp.exists() or not sp.exists():
+        pytest.skip(f"Output artifact not yet generated: {video_path}")
+
+    assert vp.stat().st_size > 200_000, f"Output video unexpectedly small: {vp.stat().st_size} B"
+    cap = cv2.VideoCapture(video_path)
+    try:
+        assert cap.isOpened(), f"Cannot open output video {video_path}"
+        n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        assert n_frames > 50, f"Too few frames in {video_path}: {n_frames}"
+    finally:
+        cap.release()
+
+    with open(sp, encoding="utf-8") as f:
+        summary = json.load(f)
+    assert summary["metadata"]["output_frames"] > 50
+    assert "kpis" in summary and "players" in summary
+    if "pl_4phase" in video_path:
+        assert summary["kpis"]["shots_total"] >= 1
+        assert summary["metadata"]["replay_events_inserted"] >= 1
+        sp_types = {e["set_piece_type"] for e in summary["set_pieces"]}
+        assert "FOUL_FREE_KICK" in sp_types
+        assert "CORNER" in sp_types
+        assert summary["kpis"]["total_mistakes"] >= 1
+
+
+def test_zero_emojis_across_repository() -> None:
+    emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
+    allowed_exts = {".py", ".md", ".sql", ".toml", ".yml", ".yaml", ".txt"}
+    skip_dirs = {".venv", ".git", "__pycache__", ".pytest_cache", "data", "previews", "warehouse"}
+
+    offenders: list[str] = []
+    for path in Path(".").rglob("*"):
+        if any(part in skip_dirs for part in path.parts):
+            continue
+        if not path.is_file() or path.suffix.lower() not in allowed_exts:
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        hits = emoji_re.findall(text)
+        if hits:
+            offenders.append(f"{path.as_posix()}: {sorted(set(hits))}")
+
+    assert not offenders, f"Emojis found in repository files: {offenders}"
+
+
+def test_live_overlay_headless_execution(tmp_path: Path) -> None:
+    showcase = Path("data/videos/pl_4phase_showcase.mp4")
+    if not showcase.exists():
+        pytest.skip("Showcase video not generated yet")
+
+    telemetry_out = tmp_path / "live_telemetry.json"
+    engine = LiveMatchOverlayEngine(
+        detect_every=3,
+        imgsz=320,
+        use_fine_tuned_player=False,
+        telemetry_json_path=telemetry_out,
+    )
+    res = engine.run(
+        source=str(showcase.as_posix()),
+        display_window=False,
+        headless=True,
+        max_frames=12,
+    )
+    assert res["frames_processed"] == 12
+    assert telemetry_out.exists()
+    saved = json.loads(telemetry_out.read_text(encoding="utf-8"))
+    for key in (
+        "timestamp_utc",
+        "frames_processed",
+        "effective_fps",
+        "mode",
+        "possession_pct",
+        "cumulative_xg",
+        "line_height_m",
+        "back_line_width_m",
+        "ball_speed_kmh",
+    ):
+        assert key in saved
+
+
+def test_bigquery_warehouse_ndjson_export(tmp_path: Path) -> None:
+    summary_path = Path("outputs/pl_4phase_summary.json")
+    ddl_path = Path("sql/bigquery_ddl_and_analytics.sql")
+    assert ddl_path.exists() and ddl_path.stat().st_size > 200
+    if not summary_path.exists():
+        pytest.skip("Summary JSON not generated yet")
+
+    exporter = MatchWarehouseExporter()
+    exported = exporter.export_local_ndjson(summary_path, out_dir=tmp_path)
+    expected_tables = (
+        "matches",
+        "frame_telemetry",
+        "shot_events",
+        "set_piece_events",
+        "player_match_stats",
+    )
+    for table_name in expected_tables:
+        p = exported[table_name]
+        assert p.exists() and p.stat().st_size > 0
+        lines = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(lines) >= 1
+        for ln in lines[:10]:
+            obj = json.loads(ln)
+            assert "match_id" in obj and "ingested_at" in obj
+
